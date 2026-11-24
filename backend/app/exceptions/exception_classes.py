@@ -28,3 +28,6 @@ class ProfileAlreadyExistsError(AppError):
 
 class ProfileNotFoundError(AppError):
     status_code = 404
+
+class TaskNotFoundError(AppError):
+    status_code = 404

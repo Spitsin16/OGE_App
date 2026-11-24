@@ -38,7 +38,7 @@ async def get_profile(
 async def edit_profile_data(
     data: StudentProfileUpdate,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user)
 ):
     service = StudentProfileService(db)
 
