@@ -31,3 +31,6 @@ class ProfileNotFoundError(AppError):
 
 class TaskNotFoundError(AppError):
     status_code = 404
+
+class AudioNotFoundError(AppError):
+    status_code = 404
