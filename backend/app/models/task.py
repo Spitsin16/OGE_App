@@ -35,6 +35,7 @@ class TaskItem(Base):
     exam_number: Mapped[int] = mapped_column(SmallInteger)
     position: Mapped[int] = mapped_column(SmallInteger)
     prompt: Mapped[str | None] = mapped_column(Text)
+    source_word: Mapped[str | None] = mapped_column(Text, nullable=True)
     correct_answers: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     fipi_question_id: Mapped[str | None] = mapped_column(String(6))
 
