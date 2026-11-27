@@ -1,0 +1,119 @@
+from datetime import datetime
+from enum import StrEnum
+
+from sqlalchemy import BigInteger, DateTime, Enum, ForeignKey, func, SmallInteger, UniqueConstraint, Text, Boolean
+from sqlalchemy.orm import Mapped, mapped_column
+
+from backend.app.database import Base
+
+
+class AttemptMode(StrEnum):
+    free_practice = "free_practice"
+    daily = "daily"
+    audit = "audit"
+    mock_exam = "mock_exam"
+
+
+class TaskAttempt(Base):
+    __tablename__ = "task_attempts"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+    )
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("users.id"),
+        nullable=False,
+    )
+
+    task_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("tasks.id"),
+        nullable=False,
+    )
+
+    mode: Mapped[AttemptMode] = mapped_column(
+        Enum(
+            AttemptMode,
+            name="attempt_mode",
+            native_enum=False,
+            create_constraint=True,
+        ),
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+class ExamTaskResult(Base):
+    __tablename__ = "exam_task_results"
+
+    __table_args__ = (
+        UniqueConstraint("attempt_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+    )
+
+    attempt_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("task_attempts.id"),
+        nullable=False,
+    )
+
+    exam_task_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("exam_tasks.id"),
+        nullable=False,
+    )
+
+    score: Mapped[int | None] = mapped_column(
+        SmallInteger,
+        nullable=True,
+    )
+
+    max_score: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+    )
+
+class TaskItemAnswer(Base):
+    __tablename__ = "task_item_answers"
+
+    __table_args__ = (
+        UniqueConstraint("exam_task_result_id", "task_item_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+    )
+
+    exam_task_result_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("exam_task_results.id"),
+        nullable=False,
+    )
+
+    task_item_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("tasks_items.id"),
+        nullable=False,
+    )
+
+    answer: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    is_correct: Mapped[bool | None] = mapped_column(
+        Boolean,
+        nullable=True,
+    )
