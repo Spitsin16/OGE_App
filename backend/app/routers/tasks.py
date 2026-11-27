@@ -5,14 +5,21 @@ from backend.app.dependencies import get_current_user
 from backend.app.models.user import User
 from backend.app.service.tasks import TaskService
 from fastapi.responses import FileResponse
+from backend.app.schemas.task import TaskOneNumberRequest
 
 router = APIRouter(prefix="/get_task", tags=["/get_task"])
 
 @router.get("/tasks/{task_id}")
-async def get_task(task_id:int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def get_group_task(task_id:int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     service = TaskService(db)
 
-    return await service.get_task(task_id)
+    return await service.get_group_task(task_id)
+
+@router.get("/one_number")
+async def get_one_number(data: TaskOneNumberRequest = Depends(), db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    service = TaskService(db)
+
+    return await service.get_one_task(data.task_id, data.exam_task_id)
 
 @router.get("/audio/{material_id}")
 async def get_audio(material_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
