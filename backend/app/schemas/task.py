@@ -60,3 +60,8 @@ class ExamTaskResponse(BaseModel):
     materials: list[TaskMaterialResponse]
     items: list[TaskItemResponse]
     options: list[TaskOptionResponse]
+
+class SubmitExamTaskRequest(BaseModel):
+    task_id: int
+    exam_task_id: int
+    answers: list[TaskAnswerRequest]

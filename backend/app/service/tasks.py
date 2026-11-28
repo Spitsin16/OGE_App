@@ -28,13 +28,17 @@ class TaskService:
             items=items,
             options=options
         )
-    
-    async def get_one_task(self, task_id: int, exam_task_id: int):
+    async def get_exam_task_in_group(self, task_id: int, exam_task_id: int):
         exam_task = await self.db.scalar(select(ExamTask).where(ExamTask.id==exam_task_id, ExamTask.task_id==task_id))
-
         if exam_task is None:
             raise TaskNotFoundError("Task not found")
         
+        return exam_task
+
+    async def get_one_task(self, task_id: int, exam_task_id: int):
+
+        exam_task = await self.get_exam_task_in_group(task_id, exam_task_id)
+
         task = await self.db.get(Task, task_id)
 
         items = (await self.db.scalars(select(TaskItem).where(TaskItem.exam_task_id==exam_task_id,TaskItem.task_id==task_id).order_by(TaskItem.position))).all()

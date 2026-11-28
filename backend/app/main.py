@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 
 from backend.app.exceptions.exception_handlers import register_exception_handlers
-from backend.app.routers import auth, student_profile, tasks
+from backend.app.routers import auth, student_profile, tasks, tasks_answer
 
 app = FastAPI(title="OGE")
 
@@ -16,3 +16,4 @@ def check_health():
 app.include_router(auth.router)
 app.include_router(student_profile.router)
 app.include_router(tasks.router)
+app.include_router(tasks_answer.router)

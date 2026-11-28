@@ -34,3 +34,6 @@ class TaskNotFoundError(AppError):
 
 class AudioNotFoundError(AppError):
     status_code = 404
+
+class InvalidTaskAnswersError(AppError):
+    status_code = 400
