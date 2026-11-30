@@ -26,3 +26,9 @@ async def get_audio(material_id: int, db: AsyncSession = Depends(get_db), curren
     service = TaskService(db)
     file_path = await service.get_audio_material(material_id)
     return FileResponse(file_path, media_type="audio/mpeg")
+
+@router.get("/tasks_by_exam_number/{exam_number}/{exam_part}")
+async def get_task_by_exam_number(exam_number: int, exam_part:str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    service = TaskService(db)
+
+    return await service.get_exam_task_by_number(exam_part, exam_number)

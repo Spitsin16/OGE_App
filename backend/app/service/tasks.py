@@ -1,6 +1,6 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.models.task import Task, TaskItem, TaskMaterial, TaskOption, ExamTask
-from backend.app.exceptions.exception_classes import TaskNotFoundError, AudioNotFoundError
+from backend.app.exceptions.exception_classes import TaskNotFoundError, AudioNotFoundError, InvalidExamParametersError
 from sqlalchemy import select, or_
 from backend.app.schemas.task import TaskResponse, ExamTaskResponse
 from pathlib import Path
@@ -34,6 +34,21 @@ class TaskService:
             raise TaskNotFoundError("Task not found")
         
         return exam_task
+    
+    async def get_exam_task_by_number(self, exam_part: str, exam_number: int):
+
+        if exam_part not in ("written", "oral"):
+            raise InvalidExamParametersError("Invalid exam part")
+
+        if exam_part == "written" and not 1 <= exam_number <= 35:
+            raise InvalidExamParametersError("Invalid written exam number")
+
+        if exam_part == "oral" and not 1 <= exam_number <= 3:
+            raise InvalidExamParametersError("Invalid oral exam number")
+
+        tasks = (await self.db.scalars(select(ExamTask).join(Task, Task.id == ExamTask.task_id).where(ExamTask.exam_number==exam_number, Task.exam_part==exam_part))).all()
+        
+        return tasks
 
     async def get_one_task(self, task_id: int, exam_task_id: int):
 

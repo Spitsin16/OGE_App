@@ -37,3 +37,6 @@ class AudioNotFoundError(AppError):
 
 class InvalidTaskAnswersError(AppError):
     status_code = 400
+
+class InvalidExamParametersError(AppError):
+    status_code = 422
