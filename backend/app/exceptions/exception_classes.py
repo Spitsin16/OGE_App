@@ -40,3 +40,6 @@ class InvalidTaskAnswersError(AppError):
 
 class InvalidExamParametersError(AppError):
     status_code = 422
+
+class InvalidTrainingError(AppError):
+    status_code = 422

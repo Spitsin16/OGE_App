@@ -35,6 +35,7 @@ class TaskResponse(BaseModel):
     materials: list[TaskMaterialResponse]
     items: list[TaskItemResponse]
     options: list[TaskOptionResponse]
+    exam_task_ids: list[int]
 
 class TaskAnswerRequest(BaseModel):
     task_item_id: int
@@ -65,3 +66,4 @@ class SubmitExamTaskRequest(BaseModel):
     task_id: int
     exam_task_id: int
     answers: list[TaskAnswerRequest]
+    training_item_id: int | None = None

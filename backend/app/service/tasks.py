@@ -18,6 +18,7 @@ class TaskService:
         items = (await self.db.scalars(select(TaskItem).where(TaskItem.task_id == task_id).order_by(TaskItem.position))).all()
         materials = ( await self.db.scalars(select(TaskMaterial).where(TaskMaterial.task_id == task_id).order_by(TaskMaterial.id))).all()
         options = (await self.db.scalars(select(TaskOption).where(TaskOption.task_id == task_id).order_by(TaskOption.position))).all()
+        exam_task_ids = (await self.db.scalars(select(ExamTask.id).where(ExamTask.task_id==task_id).order_by(ExamTask.exam_number))).all()
 
         return TaskResponse(
             id=task.id,
@@ -26,7 +27,8 @@ class TaskService:
             instruction=task.instruction,
             materials=materials,
             items=items,
-            options=options
+            options=options,
+            exam_task_ids=exam_task_ids
         )
     async def get_exam_task_in_group(self, task_id: int, exam_task_id: int):
         exam_task = await self.db.scalar(select(ExamTask).where(ExamTask.id==exam_task_id, ExamTask.task_id==task_id))

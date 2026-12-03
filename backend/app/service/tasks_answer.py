@@ -4,18 +4,26 @@ from backend.app.exceptions.exception_classes import InvalidTaskAnswersError
 from sqlalchemy import select
 from backend.app.models.task import TaskItem
 from backend.app.models.task_attempt import AttemptMode,ExamTaskResult,TaskAttempt,TaskItemAnswer
+from backend.app.models.training import Training, TrainingItem
 
 class TaskAnswerService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def answer_task(self, task_id: int, exam_task_id: int, answers: list[dict], user_id: int ):
+    async def answer_task(self, task_id: int, exam_task_id: int, answers: list[dict], user_id: int, training_item_id: int | None = None):
 
         service = TaskService(self.db)
 
         exam_task = await service.get_exam_task_in_group(task_id, exam_task_id)
 
+        if training_item_id is not None:
+            training_item = await self.db.scalar(select(TrainingItem).join(Training, Training.id == TrainingItem.training_id).where(TrainingItem.id == training_item_id,Training.user_id == user_id,TrainingItem.exam_task_id == exam_task_id,))
+
+            if training_item is None:
+                raise InvalidTaskAnswersError("Training item not found or does not match the task")
+
         task = await self.db.get(Task, task_id)
+        
 
         auto_check_task_types = {
             "listening_1_4",
@@ -75,7 +83,8 @@ class TaskAnswerService:
         try:
             attempt = TaskAttempt(user_id=user_id,
                                   task_id=task_id,
-                                  mode=AttemptMode.free_practice,)
+                                  mode=AttemptMode.free_practice,
+                                  training_item_id=training_item_id,)
 
             self.db.add(attempt)
             await self.db.flush()
