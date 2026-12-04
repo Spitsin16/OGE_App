@@ -4,7 +4,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.models.task import Task, TaskItem, TaskMaterial, TaskOption
+from backend.app.models.task import ExamTask, Task, TaskItem, TaskMaterial, TaskOption
 
 pytestmark = pytest.mark.anyio
 
@@ -34,8 +34,12 @@ async def test_get_task_returns_materials_items_and_options_without_answers(
 ) -> None:
     headers = await authorization_headers(client)
     task = await create_task(db_session)
+    second = ExamTask(task_id=task.id, exam_number=2)
+    first = ExamTask(task_id=task.id, exam_number=1)
+    db_session.add_all([second, first])
+    await db_session.flush()
     item = TaskItem(
-        task_id=task.id, exam_number=1, position=1,
+        task_id=task.id, exam_task_id=first.id, exam_number=1, position=1,
         prompt="What is the answer?", correct_answers=["2"],
     )
     material = TaskMaterial(task_id=task.id, material_type="audio", file_path="media/test.mp3")
@@ -49,6 +53,7 @@ async def test_get_task_returns_materials_items_and_options_without_answers(
     assert response.status_code == 200
     body = response.json()
     assert body["id"] == task.id
+    assert body["exam_task_ids"] == [first.id, second.id]
     assert body["materials"][0]["id"] == material.id
     assert body["items"][0]["prompt"] == "What is the answer?"
     assert "correct_answers" not in body["items"][0]
