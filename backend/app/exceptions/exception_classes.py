@@ -43,3 +43,15 @@ class InvalidExamParametersError(AppError):
 
 class InvalidTrainingError(AppError):
     status_code = 422
+
+class TrainingItemAlreadyAnsweredError(AppError):
+    status_code = 409
+
+class TrainingNotFoundError(AppError):
+    status_code = 404
+
+class TrainingAlreadyCompletedError(AppError):
+    status_code = 409
+
+class TrainingNotCompletedError(AppError):
+    status_code = 409

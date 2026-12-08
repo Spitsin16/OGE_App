@@ -1,8 +1,10 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from backend.app.exceptions.exception_classes import InvalidTrainingError
+from backend.app.exceptions.exception_classes import InvalidTrainingError, TrainingNotFoundError, TrainingAlreadyCompletedError, TrainingNotCompletedError
 from sqlalchemy import select
-from backend.app.models.task import ExamTask
+from backend.app.models.task import ExamTask, Task
 from backend.app.models.training import Training, TrainingSelectionMode, TrainingItem
+from backend.app.models.task_attempt import TaskAttempt, ExamTaskResult
+from datetime import datetime, UTC
 
 class TrainingService:
     def __init__(self, db: AsyncSession):
@@ -64,3 +66,117 @@ class TrainingService:
             await self.db.rollback()
             raise
         
+    async def get_training(self, training_id: int, user_id: int):
+        training = await self.db.scalar(select(Training).where(Training.id == training_id,Training.user_id == user_id,))
+
+        if training is None:
+            raise TrainingNotFoundError("Training not found")
+
+        return training
+
+    async def get_training_result(self, training_id: int, user_id: int):
+        training = await self.get_training(training_id, user_id)
+
+        if training.completed_at is None:
+            raise TrainingNotCompletedError("End training first")
+
+        rows = (
+            await self.db.execute(
+                select(TrainingItem, ExamTask, Task, ExamTaskResult)
+                .join(ExamTask, ExamTask.id == TrainingItem.exam_task_id)
+                .join(Task, Task.id == ExamTask.task_id)
+                .outerjoin(
+                    TaskAttempt,
+                    TaskAttempt.training_item_id == TrainingItem.id,
+                )
+                .outerjoin(
+                    ExamTaskResult,
+                    ExamTaskResult.attempt_id == TaskAttempt.id,
+                )
+                .where(TrainingItem.training_id == training_id)
+                .order_by(TrainingItem.position)
+            )
+        ).all()
+
+        items = []
+        total_score = 0
+        max_total_score = 0
+        completed_tasks = 0
+
+        auto_check_task_types = {
+            "listening_1_4",
+            "listening_5",
+            "listening_6_11",
+            "reading_12",
+            "reading_13_19",
+            "grammar_20_28",
+            "word_formation_29_34",
+        }
+
+        for training_item, exam_task, task, result in rows:
+            if task.exam_part != "written" or task.task_type not in auto_check_task_types:
+                raise InvalidTrainingError(
+                    "Training contains a task that cannot be scored yet"
+                )
+
+            if exam_task.exam_number == 5:
+                max_score = 5
+            elif exam_task.exam_number == 12:
+                max_score = 6
+            else:
+                max_score = 1
+
+            if result is None:
+                score = 0
+                is_completed = False
+            else:
+                score = result.score
+                max_score = result.max_score
+                is_completed = True
+                completed_tasks += 1
+
+            total_score += score
+            max_total_score += max_score
+
+            items.append({
+                "training_item_id": training_item.id,
+                "exam_task_id": exam_task.id,
+                "exam_number": exam_task.exam_number,
+                "position": training_item.position,
+                "is_completed": is_completed,
+                "score": score,
+                "max_score": max_score,
+            })
+
+        return {
+            "training_id": training.id,
+            "total_tasks": len(items),
+            "completed_tasks": completed_tasks,
+            "total_score": total_score,
+            "max_score": max_total_score,
+            "items": items,
+        }
+    
+    async def finish_training(self, training_id: int, user_id: int):
+        training = await self.db.scalar(select(Training).where(Training.id == training_id,Training.user_id == user_id,).with_for_update())
+
+        if training is None:
+            raise TrainingNotFoundError("Training not found")
+
+        if training.completed_at is not None:
+            raise TrainingAlreadyCompletedError(
+                "Training is already completed"
+            )
+
+        training.completed_at = datetime.now(UTC)
+
+        try:
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
+
+        return {
+            "training_id": training.id,
+            "completed_at": training.completed_at,
+        }

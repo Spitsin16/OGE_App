@@ -13,3 +13,21 @@ async def create_trainig(data: CreateTrainingRequest, db: AsyncSession = Depends
     service = TrainingService(db)
 
     return await service.create_training(current_user.id, data.exam_task_ids)
+
+@router.get("/get/{training_id}")
+async def get_trainig( training_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    service = TrainingService(db)
+
+    return await service.get_training(training_id, current_user.id)
+
+@router.get("/get_training_result/{training_id}")
+async def get_trainig_result( training_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    service = TrainingService(db)
+
+    return await service.get_training_result(training_id, current_user.id)
+
+@router.post("/finish_training/{training_id}")
+async def finish_trainig( training_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    service = TrainingService(db)
+
+    return await service.finish_training(training_id, current_user.id)

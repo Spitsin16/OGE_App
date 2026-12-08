@@ -1,6 +1,10 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.service.tasks import TaskService, Task
-from backend.app.exceptions.exception_classes import InvalidTaskAnswersError
+from backend.app.exceptions.exception_classes import (
+    InvalidTaskAnswersError,
+    TrainingAlreadyCompletedError,
+    TrainingItemAlreadyAnsweredError,
+)
 from sqlalchemy import select
 from backend.app.models.task import TaskItem
 from backend.app.models.task_attempt import AttemptMode,ExamTaskResult,TaskAttempt,TaskItemAnswer
@@ -17,10 +21,22 @@ class TaskAnswerService:
         exam_task = await service.get_exam_task_in_group(task_id, exam_task_id)
 
         if training_item_id is not None:
-            training_item = await self.db.scalar(select(TrainingItem).join(Training, Training.id == TrainingItem.training_id).where(TrainingItem.id == training_item_id,Training.user_id == user_id,TrainingItem.exam_task_id == exam_task_id,))
+            training = await self.db.scalar(
+                select(Training)
+                .join(TrainingItem, TrainingItem.training_id == Training.id)
+                .where(
+                    TrainingItem.id == training_item_id,
+                    Training.user_id == user_id,
+                    TrainingItem.exam_task_id == exam_task_id,
+                )
+                .with_for_update(of=Training)
+            )
 
-            if training_item is None:
+            if training is None:
                 raise InvalidTaskAnswersError("Training item not found or does not match the task")
+
+            if training.completed_at is not None:
+                raise TrainingAlreadyCompletedError("Training is already completed")
 
         task = await self.db.get(Task, task_id)
         
@@ -81,10 +97,18 @@ class TaskAnswerService:
             total_score += res["score"]
 
         try:
+            if training_item_id is None:
+                attempt_mode = AttemptMode.free_practice
+            else:
+                attempt_mode = AttemptMode.training
+                existing_training_item = (await self.db.scalars(select(TaskAttempt).where(TaskAttempt.training_item_id==training_item_id))).all()
+                if existing_training_item:
+                    raise TrainingItemAlreadyAnsweredError("This training task has already been answered")
+            
             attempt = TaskAttempt(user_id=user_id,
-                                  task_id=task_id,
-                                  mode=AttemptMode.free_practice,
-                                  training_item_id=training_item_id,)
+                                        task_id=task_id,
+                                        mode=attempt_mode,
+                                        training_item_id=training_item_id,)
 
             self.db.add(attempt)
             await self.db.flush()
@@ -117,9 +141,6 @@ class TaskAnswerService:
         except Exception:
             await self.db.rollback()
             raise
-
-
-
 
         return {"max_score": max_score,
                 "total_score": total_score,
