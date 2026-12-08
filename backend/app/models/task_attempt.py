@@ -12,10 +12,18 @@ class AttemptMode(StrEnum):
     daily = "daily"
     audit = "audit"
     mock_exam = "mock_exam"
+    training = "training"
 
 
 class TaskAttempt(Base):
     __tablename__ = "task_attempts"
+
+    __table_args__ = (
+    UniqueConstraint(
+        "training_item_id",
+        name="uq_task_attempts_training_item_id",
+    ),
+)
 
     id: Mapped[int] = mapped_column(
         BigInteger,
