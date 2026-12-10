@@ -9,6 +9,8 @@ from sqlalchemy import select
 from backend.app.models.task import TaskItem
 from backend.app.models.task_attempt import AttemptMode,ExamTaskResult,TaskAttempt,TaskItemAnswer
 from backend.app.models.training import Training, TrainingItem
+from backend.app.utils.task_type import auto_check_task_types
+from backend.app.utils.max_score import get_max_score
 
 class TaskAnswerService:
     def __init__(self, db: AsyncSession):
@@ -41,25 +43,12 @@ class TaskAnswerService:
         task = await self.db.get(Task, task_id)
         
 
-        auto_check_task_types = {
-            "listening_1_4",
-            "listening_5",
-            "listening_6_11",
-            "reading_12",
-            "reading_13_19",
-            "grammar_20_28",
-            "word_formation_29_34",
-        }
+        
 
         if task.exam_part != "written" or task.task_type not in auto_check_task_types:
             raise InvalidTaskAnswersError("Automatic check is unavailable for this task")
 
-        if exam_task.exam_number == 5:
-            max_score = 5
-        elif exam_task.exam_number == 12:
-            max_score = 6
-        else:
-            max_score = 1
+        max_score = get_max_score(exam_task.exam_number)
 
         items =  (await self.db.scalars(select(TaskItem).where(TaskItem.task_id==task_id, TaskItem.exam_task_id==exam_task_id))).all()
 
