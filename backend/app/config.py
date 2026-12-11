@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 30
+    yandex_api_key: SecretStr | None = None
+    yandex_folder_id: str | None = None
+    yandex_model: str = "yandexgpt-5.1"
 
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",

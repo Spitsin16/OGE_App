@@ -157,7 +157,7 @@ class TrainingService:
         completed_tasks = 0
 
         for training_item, exam_task, task, result in rows:
-            if task.exam_part != "written" or task.task_type not in auto_check_task_types:
+            if task.exam_part != "written" or (task.task_type not in auto_check_task_types and not (task.task_type == "writing_35" and exam_task.exam_number == 35)):
                 raise InvalidTrainingError(
                     "Training contains a task that cannot be scored yet"
                 )

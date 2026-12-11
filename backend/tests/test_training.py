@@ -400,7 +400,7 @@ async def test_empty_training_progress_and_result_for_unanswered_matching(client
 
 
 @pytest.mark.parametrize(("part", "task_type", "number"), [
-    ("written", "writing_35", 35), ("oral", "speaking_interview", 2),
+    ("oral", "speaking_interview", 2),
 ])
 async def test_unsupported_ai_task_does_not_get_fake_score(client, db_session, part, task_type, number):
     user = await register(client, "unsupported-training@example.com")

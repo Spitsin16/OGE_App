@@ -55,3 +55,6 @@ class TrainingAlreadyCompletedError(AppError):
 
 class TrainingNotCompletedError(AppError):
     status_code = 409
+
+class AICheckUnavailableError(AppError):
+    status_code = 502
