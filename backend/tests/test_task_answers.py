@@ -180,3 +180,23 @@ async def test_failed_commit_rolls_back_attempt_result_and_answers(client: Async
     with pytest.raises(RuntimeError, match="simulated commit failure"):
         await submit(client, user, task, exam, [{"task_item_id": items[0].id, "answer": "word"}])
     assert await counts(db_session) == (0, 0, 0)
+
+
+async def test_word_answer_accepts_typographic_apostrophe(client, db_session):
+    user = await register(client, "answer-normalization@example.com")
+    task = Task(exam_part="written", task_type="grammar_20_28", instruction="Write")
+    db_session.add(task)
+    await db_session.flush()
+    exam = ExamTask(task_id=task.id, exam_number=28)
+    db_session.add(exam)
+    await db_session.flush()
+    item = TaskItem(task_id=task.id, exam_task_id=exam.id, exam_number=28, position=1,
+                    prompt="It ___ work.", correct_answers=["does not", "doesn't"])
+    db_session.add(item)
+    await db_session.commit()
+    response = await client.post("/answer_task/answer", headers=headers(user), json={
+        "task_id": task.id, "exam_task_id": exam.id,
+        "answers": [{"task_item_id": item.id, "answer": "doesn’t"}],
+    })
+    assert response.status_code == 200
+    assert response.json()["total_score"] == 1

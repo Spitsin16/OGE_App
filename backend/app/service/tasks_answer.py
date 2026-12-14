@@ -11,6 +11,7 @@ from backend.app.models.task_attempt import AttemptMode,ExamTaskResult,TaskAttem
 from backend.app.models.training import Training, TrainingItem
 from backend.app.utils.task_type import auto_check_task_types
 from backend.app.utils.max_score import get_max_score
+from backend.app.utils.answer_normalization import normalize_answer
 
 class TaskAnswerService:
     def __init__(self, db: AsyncSession):
@@ -71,12 +72,12 @@ class TaskAnswerService:
                     if item.id == answer.task_item_id:
                         normalized_answers = []
                         for correct_answer in item.correct_answers:
-                            normalized_answer = correct_answer.strip().casefold()
+                            normalized_answer = normalize_answer(correct_answer, task.task_type)
                             normalized_answers.append(normalized_answer)
 
                         if not answer.answer.strip():
                             checked_result.append({"task_item_id": item.id, "is_correct": None, "score": 0})
-                        elif answer.answer.strip().casefold() in normalized_answers:
+                        elif normalize_answer(answer.answer, task.task_type) in normalized_answers:
                             checked_result.append({"task_item_id": item.id, "is_correct": True, "score": 1})
                         else:
                             checked_result.append({"task_item_id": item.id, "is_correct": False, "score": 0})
