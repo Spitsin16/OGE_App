@@ -93,7 +93,6 @@ class AiService:
         )).all()
         task_text = "\n\n".join([task.instruction, *materials, items[0].prompt])
         prepared = prepare_letter(letter_text)
-        # Do not keep a database transaction or training lock open during a network call.
         await self.db.rollback()
 
         if not prepared["needs_ai_check"]:

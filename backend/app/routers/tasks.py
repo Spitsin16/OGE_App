@@ -7,7 +7,7 @@ from backend.app.service.tasks import TaskService
 from fastapi.responses import FileResponse
 from backend.app.schemas.task import TaskOneNumberRequest
 
-router = APIRouter(prefix="/get_task", tags=["/get_task"])
+router = APIRouter(prefix="/get_task", tags=["get_task"])
 
 @router.get("/tasks/{task_id}")
 async def get_group_task(task_id:int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):

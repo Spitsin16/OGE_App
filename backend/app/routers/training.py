@@ -6,7 +6,7 @@ from backend.app.models import User
 from backend.app.dependencies import get_current_user
 from backend.app.service.training import TrainingService
 
-router = APIRouter(prefix="/training", tags=["/training"])
+router = APIRouter(prefix="/training", tags=["training"])
 
 @router.post("/create")
 async def create_trainig(data: CreateTrainingRequest, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
