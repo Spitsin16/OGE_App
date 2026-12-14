@@ -157,12 +157,14 @@ class TrainingService:
         completed_tasks = 0
 
         for training_item, exam_task, task, result in rows:
-            if task.exam_part != "written" or (task.task_type not in auto_check_task_types and not (task.task_type == "writing_35" and exam_task.exam_number == 35)):
+            oral_max_scores = {("speaking_read_aloud", 1): 2, ("speaking_interview", 2): 6, ("speaking_monologue", 3): 7}
+            oral_max_score = oral_max_scores.get((task.task_type, exam_task.exam_number)) if task.exam_part == "oral" else None
+            if oral_max_score is None and (task.exam_part != "written" or (task.task_type not in auto_check_task_types and not (task.task_type == "writing_35" and exam_task.exam_number == 35))):
                 raise InvalidTrainingError(
                     "Training contains a task that cannot be scored yet"
                 )
 
-            max_score = get_max_score(exam_task.exam_number)
+            max_score = oral_max_score if oral_max_score is not None else get_max_score(exam_task.exam_number)
 
             if result is None:
                 score = 0
@@ -173,7 +175,10 @@ class TrainingService:
                 is_completed = True
                 completed_tasks += 1
 
-            total_score += score
+            if score is None:
+                total_score = None
+            elif total_score is not None:
+                total_score += score
             max_total_score += max_score
 
             items.append({

@@ -1,6 +1,6 @@
 from backend.app.database import Base
 from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy import BigInteger, String, Text, ForeignKey, SmallInteger, UniqueConstraint
+from sqlalchemy import BigInteger, String, Text, ForeignKey, SmallInteger, UniqueConstraint, JSON
 from sqlalchemy.dialects.postgresql import ARRAY
 
 class Task(Base):
@@ -75,3 +75,14 @@ class ExamTask(Base):
         SmallInteger,
         nullable=False,
     )
+
+class TaskContentSource(Base):
+    __tablename__ = "task_content_sources"
+    __table_args__ = (UniqueConstraint("source", "external_id", name="uq_task_content_source_external"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    task_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("tasks.id"), unique=True, nullable=False)
+    source: Mapped[str] = mapped_column(String(50), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(150), nullable=False)
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    review_data: Mapped[dict] = mapped_column(JSON, nullable=False)
