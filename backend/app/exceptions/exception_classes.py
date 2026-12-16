@@ -54,3 +54,7 @@ class AICheckUnavailableError(AppError):
 
 class AuditAlreadyExist(AppError):
     status_code = 409
+
+class AuditNotFound(AppError):
+    status_code = 404
+
