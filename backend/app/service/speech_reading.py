@@ -10,10 +10,11 @@ from backend.app.exceptions.exception_classes import (
     TrainingItemAlreadyAnsweredError,
 )
 from backend.app.models.speech_recognition import SpeechRecognitionJob
-from backend.app.models.task import Task, TaskItem
+from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAttempt
 from backend.app.models.training import Training, TrainingItem
 from backend.app.schemas.speech import ReadingAnalysisResponse
+from backend.app.service.audit import AuditService
 from backend.app.service.tasks import TaskService
 from backend.app.utils import speechkit
 from backend.app.utils.reading_analysis import (
@@ -209,6 +210,9 @@ class SpeechReadingService:
                         max_score=2,
                     )
                 )
+                exam_task = await self.db.get(ExamTask, job.exam_task_id)
+                task = await self.db.get(Task, job.task_id)
+                await AuditService(self.db).record_attempt(user_id, exam_task, task, attempt)
                 job.transcript = transcript
                 job.differences = compare_reading(reference, transcript or "")
         result = self._response(job)

@@ -52,9 +52,13 @@ class TrainingNotCompletedError(AppError):
 class AICheckUnavailableError(AppError):
     status_code = 502
 
-class AuditAlreadyExist(AppError):
+class AuditAlreadyExistError(AppError):
     status_code = 409
 
-class AuditNotFound(AppError):
+class AuditNotFoundError(AppError):
     status_code = 404
 
+
+
+class AuditConfigurationError(AppError):
+    status_code = 503

@@ -12,7 +12,7 @@ from backend.app.exceptions.exception_classes import (
 )
 from backend.app.models.interview_question import InterviewQuestion
 from backend.app.models.oral_assessment import OralAssessment
-from backend.app.models.task import Task, TaskItem
+from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAttempt
 from backend.app.models.training import Training, TrainingItem
 from backend.app.schemas.oral_assessment import (
@@ -20,6 +20,7 @@ from backend.app.schemas.oral_assessment import (
     MonologueEvaluation,
     OralAssessmentResponse,
 )
+from backend.app.service.audit import AuditService
 from backend.app.service.speech_reading import SpeechReadingService
 from backend.app.service.tasks import TaskService
 from backend.app.utils import speechkit
@@ -377,6 +378,10 @@ class OralAssessmentService:
                         max_score=evaluation["max_score"],
                     )
                 )
+                if evaluation["score"] is not None:
+                    exam_task = await self.db.get(ExamTask, job.exam_task_id)
+                    task = await self.db.get(Task, job.task_id)
+                    await AuditService(self.db).record_attempt(user_id, exam_task, task, attempt)
             job.status = status
             job.evaluation = evaluation
         result = self._response(job)

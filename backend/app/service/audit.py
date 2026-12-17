@@ -1,10 +1,13 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 from datetime import datetime, UTC, timedelta
+from collections import Counter
 from backend.app.models.audit import Audit, AuditItem, AuditSetItem
 from random import randint
-from backend.app.exceptions.exception_classes import AuditAlreadyExist, AudioNotFoundError
-from backend.app.models.task import ExamTask, Task, 
+from backend.app.exceptions.exception_classes import AuditAlreadyExistError, AuditNotFoundError, InvalidTaskAnswersError, AuditConfigurationError
+from sqlalchemy.exc import IntegrityError
+from backend.app.models.task_attempt import TaskAttempt, ExamTaskResult
+from backend.app.models.task import ExamTask, Task
 
 class AuditService:
     def __init__(self, db: AsyncSession):
@@ -15,7 +18,7 @@ class AuditService:
         existing_audit = await self.db.scalar(select(Audit).where(Audit.user_id == user_id))
 
         if existing_audit is not None:
-            raise AuditAlreadyExist("Audit alredy exist")
+            raise AuditAlreadyExistError("Audit alredy exist")
         
         now = datetime.now(UTC)
         set_number = randint(1,3)
@@ -25,34 +28,147 @@ class AuditService:
                       status = "in_progress",
                       started_at = now,
                       ends_at = now + timedelta(days=3))
-        
-        self.db.add(audit)
-        await self.db.flush()
-        items = []
-        audit_items = (await self.db.execute(select(AuditSetItem.exam_task_id,ExamTask.exam_number,Task.exam_part)
+        try:
+            self.db.add(audit)
+            await self.db.flush()
+
+            audit_items = (await self.db.execute(select(AuditSetItem.exam_task_id,ExamTask.exam_number,Task.exam_part)
                                              .join(ExamTask, ExamTask.id == AuditSetItem.exam_task_id)
                                              .join(Task, Task.id == ExamTask.task_id)
                                              .where(AuditSetItem.audit_set_id == set_number)
                                              .order_by(AuditSetItem.position))).all()
         
-        items = []
+            expected = Counter({("written", number): 2 for number in range(1, 35)})
+            expected[("written", 35)] = 1
+            for number in range(1, 4):
+                expected[("oral", number)] = 1
+            actual = Counter((part, number) for _, number, part in audit_items)
+            if actual != expected:
+                raise AuditConfigurationError("Audit set is incomplete or invalid")
 
-        for exam_task_id, exam_numder, exam_part in audit_items:
-            items.append(AuditItem(audit_id = audit.id,
-                                   exam_part = exam_part,
-                                   exam_number = exam_numder,
-                                   suggested_exam_task_id = exam_task_id))
-        self.db.add_all(items)
-        await self.db.commit()
-        return audit
-    
-    async def get_audit_task(self, user_id: int):
+            items = []
+
+            for exam_task_id, exam_numder, exam_part in audit_items:
+                items.append(AuditItem(audit_id = audit.id,
+                                    exam_part = exam_part,
+                                    exam_number = exam_numder,
+                                    suggested_exam_task_id = exam_task_id))
+            self.db.add_all(items)
+            await self.db.commit()
+            return audit
+        except IntegrityError as error:
+            await self.db.rollback()
+            constraint = getattr(error.orig, "constraint_name", None) or getattr(
+                getattr(error.orig, "__cause__", None), "constraint_name", None
+            )
+            if constraint == "uq_audits_user_id":
+                raise AuditAlreadyExistError("Audit already exists") from error
+            raise
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def record_attempt(self, user_id, exam_task, task, attempt, audit_item_id=None):
+        audit = await self.db.scalar(
+            select(Audit).where(Audit.user_id == user_id).with_for_update()
+        )
+        if audit is None:
+            if audit_item_id is not None:
+                raise InvalidTaskAnswersError("Audit item not found")
+            return
+
+        completed_count = await self.db.scalar(
+            select(func.count(AuditItem.id)).where(
+                AuditItem.audit_id == audit.id, AuditItem.attempt_id.is_not(None)
+            )
+        )
+        now = datetime.now(UTC)
+        if audit.status == "completed":
+            if audit_item_id is not None:
+                raise InvalidTaskAnswersError("Audit is completed")
+            return
+        if now >= audit.ends_at and completed_count:
+            audit.status = "completed"
+            audit.completed_at = now
+            if audit_item_id is not None:
+                raise InvalidTaskAnswersError("Audit has expired")
+            return
+        if audit.status not in ("in_progress", "waiting_for_answer"):
+            if audit_item_id is not None:
+                raise InvalidTaskAnswersError("Audit is not in progress")
+            return
+
+        previous = await self.db.scalar(
+            select(ExamTaskResult.id).join(TaskAttempt, TaskAttempt.id == ExamTaskResult.attempt_id)
+            .where(TaskAttempt.user_id == user_id, ExamTaskResult.exam_task_id == exam_task.id,
+                   TaskAttempt.id != attempt.id).limit(1)
+        )
+        if previous is not None:
+            if audit_item_id is not None:
+                raise InvalidTaskAnswersError("Task was already attempted")
+            return
+        candidates = (await self.db.scalars(
+            select(AuditItem).where(AuditItem.audit_id == audit.id,
+                AuditItem.exam_part == task.exam_part, AuditItem.exam_number == exam_task.exam_number,
+                AuditItem.attempt_id.is_(None)).order_by(AuditItem.id)
+        )).all()
+        if audit_item_id is not None:
+            selected = next((item for item in candidates if item.id == audit_item_id), None)
+            if selected is None:
+                raise InvalidTaskAnswersError("Audit item not found, already answered or task mismatch")
+        else:
+            selected = next((item for item in candidates if item.suggested_exam_task_id == exam_task.id), None)
+            if selected is None and candidates:
+                selected = candidates[0]
+        if selected is None:
+            return
+        selected.attempt_id = attempt.id
+        await self.db.flush()
+        remaining = await self.db.scalar(select(func.count(AuditItem.id)).where(
+            AuditItem.audit_id == audit.id, AuditItem.attempt_id.is_(None)
+        ))
+        if not remaining or now >= audit.ends_at:
+            audit.status = "completed"
+            audit.completed_at = now
+
+    async def get_current_audit(self, user_id: int):
         existing_audit = await self.db.scalar(select(Audit).where(Audit.user_id == user_id))
 
         if existing_audit is None:
-            raise AudioNotFoundError("Audit not found")
+            raise AuditNotFoundError("Audit not found")
         
-        audit_items = ( await self.db.scalars(select(AuditSetItem).where(AuditSetItem.audit_set_id == existing_audit.set_number).order_by(AuditSetItem.position))).all()
+        rows = (await self.db.execute(
+            select(AuditItem, ExamTask.task_id).join(ExamTask, ExamTask.id == AuditItem.suggested_exam_task_id)
+            .where(AuditItem.audit_id == existing_audit.id).order_by(AuditItem.id)
+        )).all()
+        audit_items = [item for item, _ in rows]
+        if existing_audit.status != "completed" and datetime.now(UTC) >= existing_audit.ends_at:
+            if any(item.attempt_id is not None for item in audit_items):
+                existing_audit.status = "completed"
+                existing_audit.completed_at = datetime.now(UTC)
+            else:
+                existing_audit.status = "waiting_for_answer"
+            await self.db.commit()
         
-        return audit_items
+        completed_tasks = sum(1 for item in audit_items if item.attempt_id is not None)
+
+        return {
+    "audit_id": existing_audit.id,
+    "status": existing_audit.status,
+    "started_at": existing_audit.started_at,
+    "ends_at": existing_audit.ends_at,
+    "total_tasks": len(audit_items),
+    "completed_tasks": completed_tasks,
+    "items": [
+        {
+            "id": item.id,
+            "exam_part": item.exam_part,
+            "exam_number": item.exam_number,
+            "exam_task_id": item.suggested_exam_task_id,
+            "task_id": task_id,
+            "is_completed": item.attempt_id is not None
+        }
+        for item, task_id in rows
+    ]
+}
             

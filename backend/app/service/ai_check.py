@@ -16,6 +16,7 @@ from backend.app.models.task_attempt import (
 )
 from backend.app.models.training import Training, TrainingItem
 from backend.app.schemas.latter import LetterCheckResult, LetterResponse
+from backend.app.service.audit import AuditService
 from backend.app.service.tasks import TaskService
 from backend.app.utils.letter.letter import prepare_letter
 from backend.app.utils.letter.letter_prompt import build_letter_prompt
@@ -132,6 +133,9 @@ class AiService:
                 k1=result.k1, k2=result.k2, k3=result.k3, k4=result.k4,
                 feedback=result.feedback,
             ))
+            exam_task = await self.db.get(ExamTask, exam_task_id)
+            task = await self.db.get(Task, task_id)
+            await AuditService(self.db).record_attempt(user_id, exam_task, task, attempt)
             result_data = LetterResponse(
                 **result.model_dump(), attempt_id=attempt.id,
                 exam_task_result_id=exam_result.id, total_score=total_score,
