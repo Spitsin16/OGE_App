@@ -9,13 +9,19 @@ from backend.app.models.task import ExamTask, Task, TaskContentSource, TaskItem
 from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt, TaskItemAnswer
 from backend.app.scoring.closed_adapter import InvalidClosedEvidence
 from backend.app.scoring.closed_repository import calculate_closed_profile, load_closed_evidence
+from backend.tests.test_registration_audit import seed_audit_sets
 
 pytestmark = pytest.mark.anyio
 
 
+@pytest.fixture(autouse=True)
+async def seeded_audit_sets(db_session):
+    await seed_audit_sets(db_session)
+
+
 async def register(client, email):
     response = await client.post("/auth/register", json={"email": email, "password": "strong-password"})
-    assert response.status_code == 201
+    assert response.status_code == 201, response.text
     return response.json()
 
 
@@ -52,21 +58,27 @@ async def counts(db):
                   for model in (TaskAttempt, ExamTaskResult, TaskItemAnswer)])
 
 
-async def test_real_audit_and_free_attempt_count_once_and_isolate_users(client, db_session):
+@pytest.mark.parametrize("submitted_as_audit", [True, False])
+async def test_real_audit_and_free_attempt_count_once_and_isolate_users(
+    client, db_session, submitted_as_audit
+):
     user = await register(client, "engine-first@example.com")
     other = await register(client, "engine-second@example.com")
     uid = user["user"]["id"]
     task, exam, items = await make_task(db_session, sha="a"*64)
-    now = datetime.now(UTC)
-    audit = Audit(user_id=uid, set_number=1, status="in_progress",
-                  started_at=now, ends_at=now + timedelta(days=3))
-    db_session.add(audit)
-    await db_session.flush()
-    item = AuditItem(audit_id=audit.id, exam_part="written", exam_number=20,
-                     suggested_exam_task_id=exam.id)
-    db_session.add(item)
-    await db_session.commit()
-    await submit(client, user, task, exam, items, ["wrong"], audit_item_id=item.id)
+    audit = await db_session.scalar(select(Audit).where(Audit.user_id == uid))
+    item = await db_session.scalar(
+        select(AuditItem)
+        .where(
+            AuditItem.audit_id == audit.id,
+            AuditItem.exam_part == "written",
+            AuditItem.exam_number == exam.exam_number,
+        )
+        .order_by(AuditItem.id)
+        .limit(1)
+    )
+    context = {"audit_item_id": item.id} if submitted_as_audit else {}
+    await submit(client, user, task, exam, items, ["wrong"], **context)
     await submit(client, user, task, exam, items, ["yes"])
     await submit(client, other, task, exam, items, ["yes"])
 
@@ -74,7 +86,10 @@ async def test_real_audit_and_free_attempt_count_once_and_isolate_users(client, 
     before = await counts(db_session)
     evidence = await load_closed_evidence(db_session, uid, as_of=now)
     assert len(evidence) == 2
-    assert {ev.mode for ev in evidence} == {"audit", "free_practice"}
+    assert [ev.mode for ev in evidence] == [
+        "audit" if submitted_as_audit else "free_practice", "free_practice"
+    ]
+    await db_session.refresh(item)
     assert item.attempt_id == evidence[0].attempt_id
     profile = await calculate_closed_profile(db_session, uid, as_of=now)
     skill = profile.by_skill["grammar_20_28"]
