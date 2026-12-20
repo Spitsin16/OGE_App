@@ -6,7 +6,7 @@ from backend.app.models.audit import Audit, AuditItem, AuditSetItem
 from random import randint
 from backend.app.exceptions.exception_classes import AuditAlreadyExistError, AuditNotFoundError, InvalidTaskAnswersError, AuditConfigurationError
 from sqlalchemy.exc import IntegrityError
-from backend.app.models.task_attempt import TaskAttempt, ExamTaskResult
+from backend.app.models.task_attempt import TaskAttempt, ExamTaskResult, TaskItemAnswer
 from backend.app.models.task import ExamTask, Task
 
 class AuditService:
@@ -54,7 +54,7 @@ class AuditService:
                                     exam_number = exam_numder,
                                     suggested_exam_task_id = exam_task_id))
             self.db.add_all(items)
-            await self.db.commit()
+            await self.db.flush()
             return audit
         except IntegrityError as error:
             await self.db.rollback()
@@ -98,11 +98,27 @@ class AuditService:
                 raise InvalidTaskAnswersError("Audit is not in progress")
             return
 
-        previous = await self.db.scalar(
-            select(ExamTaskResult.id).join(TaskAttempt, TaskAttempt.id == ExamTaskResult.attempt_id)
-            .where(TaskAttempt.user_id == user_id, ExamTaskResult.exam_task_id == exam_task.id,
-                   TaskAttempt.id != attempt.id).limit(1)
+        previous_result = (
+            select(ExamTaskResult.id)
+            .join(TaskAttempt, TaskAttempt.id == ExamTaskResult.attempt_id)
+            .where(
+                TaskAttempt.user_id == user_id,
+                TaskAttempt.id != attempt.id,
+                ExamTaskResult.exam_task_id == exam_task.id,
+                ExamTaskResult.score.is_not(None),
+            )
         )
+        if task.exam_part == "written":
+            previous_result = previous_result.where(
+                select(TaskItemAnswer.id)
+                .where(
+                    TaskItemAnswer.exam_task_result_id == ExamTaskResult.id,
+                    TaskItemAnswer.answer.is_not(None),
+                    func.btrim(TaskItemAnswer.answer) != "",
+                )
+                .exists()
+            )
+        previous = await self.db.scalar(previous_result.limit(1))
         if previous is not None:
             if audit_item_id is not None:
                 raise InvalidTaskAnswersError("Task was already attempted")
@@ -132,7 +148,7 @@ class AuditService:
             audit.completed_at = now
 
     async def get_current_audit(self, user_id: int):
-        existing_audit = await self.db.scalar(select(Audit).where(Audit.user_id == user_id))
+        existing_audit = await self.db.scalar(select(Audit).where(Audit.user_id == user_id).with_for_update())
 
         if existing_audit is None:
             raise AuditNotFoundError("Audit not found")
@@ -148,27 +164,52 @@ class AuditService:
                 existing_audit.completed_at = datetime.now(UTC)
             else:
                 existing_audit.status = "waiting_for_answer"
-            await self.db.commit()
-        
+
         completed_tasks = sum(1 for item in audit_items if item.attempt_id is not None)
 
-        return {
-    "audit_id": existing_audit.id,
-    "status": existing_audit.status,
-    "started_at": existing_audit.started_at,
-    "ends_at": existing_audit.ends_at,
-    "total_tasks": len(audit_items),
-    "completed_tasks": completed_tasks,
-    "items": [
-        {
-            "id": item.id,
-            "exam_part": item.exam_part,
-            "exam_number": item.exam_number,
-            "exam_task_id": item.suggested_exam_task_id,
-            "task_id": task_id,
-            "is_completed": item.attempt_id is not None
+        summary = None
+        if existing_audit.status == "completed":
+            results = (await self.db.execute(
+                select(AuditItem.exam_part, Task.task_type, ExamTaskResult.score, ExamTaskResult.max_score)
+                .join(ExamTask, ExamTask.id == AuditItem.suggested_exam_task_id)
+                .join(Task, Task.id == ExamTask.task_id)
+                .outerjoin(ExamTaskResult, ExamTaskResult.attempt_id == AuditItem.attempt_id)
+                .where(AuditItem.audit_id == existing_audit.id)
+                .order_by(AuditItem.id)
+            )).all()
+            sections = {}
+            for part, task_type, score, maximum in results:
+                section = sections.setdefault((part, task_type), {
+                    "exam_part": part, "task_type": task_type, "total_tasks": 0,
+                    "graded_tasks": 0, "score": 0, "max_score": 0,
+                })
+                section["total_tasks"] += 1
+                if score is not None:
+                    section["graded_tasks"] += 1
+                    section["score"] += score
+                    section["max_score"] += maximum
+            summary = {"sections": list(sections.values())}
+
+        response = {
+            "audit_id": existing_audit.id,
+            "status": existing_audit.status,
+            "started_at": existing_audit.started_at,
+            "ends_at": existing_audit.ends_at,
+            "completed_at": existing_audit.completed_at,
+            "total_tasks": len(audit_items),
+            "completed_tasks": completed_tasks,
+            "summary": summary,
+            "items": [
+                {
+                    "id": item.id,
+                    "exam_part": item.exam_part,
+                    "exam_number": item.exam_number,
+                    "exam_task_id": item.suggested_exam_task_id,
+                    "task_id": task_id,
+                    "is_completed": item.attempt_id is not None,
+                }
+                for item, task_id in rows
+            ],
         }
-        for item, task_id in rows
-    ]
-}
-            
+        await self.db.commit()
+        return response

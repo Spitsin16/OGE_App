@@ -1,3 +1,4 @@
+from asyncio import CancelledError
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +16,9 @@ from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAtt
 from backend.app.models.training import Training, TrainingItem
 from backend.app.schemas.speech import ReadingAnalysisResponse
 from backend.app.service.audit import AuditService
+from backend.app.service.audit_ai import (
+    release_audit_ai_check, reserve_audit_ai_check, settle_audit_ai_check, lock_audit_ai_reservation,
+)
 from backend.app.service.tasks import TaskService
 from backend.app.utils import speechkit
 from backend.app.utils.reading_analysis import (
@@ -112,13 +116,17 @@ class SpeechReadingService:
             raise InvalidTaskAnswersError("Reading task has no reference text")
         reference = reading_text(items[0].prompt)
         # Release the database transaction before waiting for a paid external request.
-        await self.db.rollback()
+        reservation_id = await reserve_audit_ai_check(self.db, user_id, "oral", 1)
         try:
             operation_id = await speechkit.start_recognition(audio)
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
+            await release_audit_ai_check(self.db, reservation_id)
             raise AICheckUnavailableError(
                 "Speech recognition is temporarily unavailable"
             ) from error
+        except (Exception, CancelledError):
+            await release_audit_ai_check(self.db, reservation_id)
+            raise
         try:
             if training_item_id is not None:
                 await self._validate_training_item(
@@ -129,17 +137,19 @@ class SpeechReadingService:
                 task_id=task_id,
                 exam_task_id=exam_task_id,
                 training_item_id=training_item_id,
+                audit_ai_check_id=reservation_id,
                 operation_id=operation_id,
                 reference_text=reference,
                 status="pending",
             )
+            await lock_audit_ai_reservation(self.db, reservation_id)
             self.db.add(job)
             await self.db.flush()
             result = self._response(job)
             await self.db.commit()
             return result
-        except Exception:
-            await self.db.rollback()
+        except (Exception, CancelledError):
+            await release_audit_ai_check(self.db, reservation_id)
             raise
 
     async def get_result(self, user_id: int, job_id: int) -> ReadingAnalysisResponse:
@@ -215,6 +225,9 @@ class SpeechReadingService:
                 await AuditService(self.db).record_attempt(user_id, exam_task, task, attempt)
                 job.transcript = transcript
                 job.differences = compare_reading(reference, transcript or "")
+            await settle_audit_ai_check(
+                self.db, job.audit_ai_check_id, succeeded=job.status == "completed"
+            )
         result = self._response(job)
         await self.db.commit()
         return result

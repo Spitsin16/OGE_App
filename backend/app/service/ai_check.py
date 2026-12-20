@@ -1,3 +1,5 @@
+from asyncio import CancelledError
+
 import httpx
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -17,6 +19,7 @@ from backend.app.models.task_attempt import (
 from backend.app.models.training import Training, TrainingItem
 from backend.app.schemas.latter import LetterCheckResult, LetterResponse
 from backend.app.service.audit import AuditService
+from backend.app.service.audit_ai import reserve_audit_ai_check, release_audit_ai_check, lock_audit_ai_reservation
 from backend.app.service.tasks import TaskService
 from backend.app.utils.letter.letter import prepare_letter
 from backend.app.utils.letter.letter_prompt import build_letter_prompt
@@ -94,22 +97,21 @@ class AiService:
         )).all()
         task_text = "\n\n".join([task.instruction, *materials, items[0].prompt])
         prepared = prepare_letter(letter_text)
-        await self.db.rollback()
-
-        if not prepared["needs_ai_check"]:
-            result = LetterCheckResult(k1=0, k2=0, k3=0, k4=0, feedback=["Письмо содержит меньше 90 слов."])
-        else:
-            prompt = build_letter_prompt(task_text, prepared["checked_text"])
-            try:
-                response = await ask_yandex(prompt, LetterCheckResult.model_json_schema())
-                result = LetterCheckResult.model_validate_json(response)
-            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
-                raise AICheckUnavailableError("Letter checking is temporarily unavailable") from error
-        if result.k1 == 0:
-            result = LetterCheckResult(k1=0, k2=0, k3=0, k4=0, feedback=result.feedback)
-        total_score = result.k1 + result.k2 + result.k3 + result.k4
+        reservation_id = await reserve_audit_ai_check(self.db, user_id, "written", 35)
 
         try:
+            if not prepared["needs_ai_check"]:
+                result = LetterCheckResult(k1=0, k2=0, k3=0, k4=0, feedback=["Письмо содержит меньше 90 слов."])
+            else:
+                prompt = build_letter_prompt(task_text, prepared["checked_text"])
+                try:
+                    response = await ask_yandex(prompt, LetterCheckResult.model_json_schema())
+                    result = LetterCheckResult.model_validate_json(response)
+                except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
+                    raise AICheckUnavailableError("Letter checking is temporarily unavailable") from error
+            if result.k1 == 0:
+                result = LetterCheckResult(k1=0, k2=0, k3=0, k4=0, feedback=result.feedback)
+            total_score = result.k1 + result.k2 + result.k3 + result.k4
             if training_item_id is not None:
                 await self._check_training_item(user_id, exam_task_id, training_item_id, lock=True)
             attempt = TaskAttempt(
@@ -141,16 +143,19 @@ class AiService:
                 exam_task_result_id=exam_result.id, total_score=total_score,
                 max_score=10, word_count=prepared["word_count"],
             )
+            if reservation_id is not None:
+                check = await lock_audit_ai_reservation(self.db, reservation_id)
+                check.status = "used"
             await self.db.commit()
             return result_data
         except IntegrityError as error:
-            await self.db.rollback()
+            await release_audit_ai_check(self.db, reservation_id)
             constraint = getattr(error.orig, "constraint_name", None) or getattr(
                 getattr(error.orig, "__cause__", None), "constraint_name", None
             )
             if constraint == "uq_task_attempts_training_item_id":
                 raise TrainingItemAlreadyAnsweredError("This training task has already been answered") from error
             raise
-        except Exception:
-            await self.db.rollback()
+        except (Exception, CancelledError):
+            await release_audit_ai_check(self.db, reservation_id)
             raise

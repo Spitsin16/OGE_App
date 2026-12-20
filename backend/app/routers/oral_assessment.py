@@ -8,7 +8,7 @@ from backend.app.schemas.oral_assessment import OralAssessmentResponse
 from backend.app.service.oral_assessment import OralAssessmentService
 from backend.app.utils.reading_analysis import MAX_AUDIO_BYTES
 
-router = APIRouter(prefix="/ai/oral", tags=["Oral part"])
+router = APIRouter(prefix="/ai/oral", tags=["oral part"])
 
 
 @router.post("/assessments", response_model=OralAssessmentResponse, status_code=202)
