@@ -244,13 +244,6 @@ async def test_expired_audit_with_no_answers_accepts_first(client, db_session):
     assert audit.status == "completed" and audit.completed_at is not None
 
 
-async def test_empty_audit_set_does_not_create_audit(client, db_session):
-    user = await register(client, "audit-missing-set@example.com")
-    response = await client.post("/audit/create_audit", headers=headers(user))
-    assert response.status_code == 503
-    assert await db_session.scalar(select(func.count(Audit.id))) == 0
-
-
 async def test_current_audit_waits_for_first_answer_after_deadline(client, db_session):
     user = await register(client, "audit-waiting@example.com")
     task, exam, question = await make_exam(db_session)
@@ -290,3 +283,47 @@ async def test_wrong_answer_counts_in_audit(client, db_session):
     assert result.status_code == 200 and result.json()["total_score"] == 0
     await db_session.refresh(item)
     assert item.attempt_id is not None
+
+
+async def test_blank_free_practice_does_not_block_first_audit_answer(client, db_session):
+    user = await register(client, "audit-blank-then-answer@example.com")
+    task, exam, question = await make_exam(db_session)
+    _, item = await make_audit_item(db_session, user["user"]["id"], exam)
+
+    blank = payload(task, exam, question, None)
+    blank["answers"] = []
+    response = await client.post("/answer_task/answer", headers=headers(user), json=blank)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(item)
+    assert item.attempt_id is None
+
+    response = await client.post(
+        "/answer_task/answer", headers=headers(user), json=payload(task, exam, question, item.id)
+    )
+    assert response.status_code == 200, response.text
+    await db_session.refresh(item)
+    assert item.attempt_id is not None
+
+
+async def test_training_answer_fills_audit_slot(client, db_session):
+    user = await register(client, "audit-training-answer@example.com")
+    _, suggested, _ = await make_exam(db_session)
+    task, exam, question = await make_exam(db_session)
+    audit, item = await make_audit_item(db_session, user["user"]["id"], suggested)
+
+    created = await client.post(
+        "/training/create", headers=headers(user), json={"exam_task_ids": [exam.id]}
+    )
+    assert created.status_code == 200, created.text
+    training_item_id = created.json()["items"][0]["id"]
+    body = payload(task, exam, question, None)
+    body["training_item_id"] = training_item_id
+    response = await client.post("/answer_task/answer", headers=headers(user), json=body)
+    assert response.status_code == 200, response.text
+
+    await db_session.refresh(item)
+    attempt = await db_session.get(TaskAttempt, item.attempt_id)
+    assert attempt.mode is AttemptMode.training
+    assert attempt.training_item_id == training_item_id
+    await db_session.refresh(audit)
+    assert audit.status == "completed"

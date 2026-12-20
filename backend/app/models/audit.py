@@ -156,3 +156,17 @@ class AuditSetItem(Base):
         SmallInteger,
         nullable=False,
     )
+
+class AuditAiCheck(Base):
+    __tablename__ = "audit_ai_checks"
+    __table_args__ = (
+        UniqueConstraint("audit_id", "exam_part", "exam_number", name="uq_audit_ai_checks_slot"),
+        CheckConstraint("status IN ('pending', 'used')", name="ck_audit_ai_checks_status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    audit_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("audits.id"), nullable=False)
+    exam_part: Mapped[str] = mapped_column(String(20), nullable=False)
+    exam_number: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(10), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -1,3 +1,4 @@
+from asyncio import CancelledError
 import asyncio
 import re
 
@@ -21,6 +22,9 @@ from backend.app.schemas.oral_assessment import (
     OralAssessmentResponse,
 )
 from backend.app.service.audit import AuditService
+from backend.app.service.audit_ai import (
+    release_audit_ai_check, reserve_audit_ai_check, settle_audit_ai_check, lock_audit_ai_reservation,
+)
 from backend.app.service.speech_reading import SpeechReadingService
 from backend.app.service.tasks import TaskService
 from backend.app.utils import speechkit
@@ -124,7 +128,7 @@ class OralAssessmentService:
                 {"text": question.text, "verified": question.verified}
                 for question in questions
             ]
-        await self.db.rollback()
+        reservation_id = await reserve_audit_ai_check(self.db, user_id, "oral", number)
         try:
             operation_ids = []
             for audio in answers:
@@ -132,9 +136,13 @@ class OralAssessmentService:
                     await speechkit.start_recognition(audio) if audio else None
                 )
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
+            await release_audit_ai_check(self.db, reservation_id)
             raise AICheckUnavailableError(
                 "Speech recognition is temporarily unavailable"
             ) from error
+        except (Exception, CancelledError):
+            await release_audit_ai_check(self.db, reservation_id)
+            raise
         try:
             if training_item_id is not None:
                 await SpeechReadingService(self.db)._validate_training_item(
@@ -145,6 +153,7 @@ class OralAssessmentService:
                 task_id=task_id,
                 exam_task_id=exam_task_id,
                 training_item_id=training_item_id,
+                audit_ai_check_id=reservation_id,
                 exam_number=number,
                 task_text=task_text,
                 operation_ids=operation_ids,
@@ -152,13 +161,14 @@ class OralAssessmentService:
                 questions_snapshot=questions_snapshot,
                 status="pending",
             )
+            await lock_audit_ai_reservation(self.db, reservation_id)
             self.db.add(job)
             await self.db.flush()
             response = self._response(job)
             await self.db.commit()
             return response
-        except Exception:
-            await self.db.rollback()
+        except (Exception, CancelledError):
+            await release_audit_ai_check(self.db, reservation_id)
             raise
 
     async def get_result(
@@ -384,6 +394,10 @@ class OralAssessmentService:
                     await AuditService(self.db).record_attempt(user_id, exam_task, task, attempt)
             job.status = status
             job.evaluation = evaluation
+            if status in ("completed", "failed"):
+                await settle_audit_ai_check(
+                    self.db, job.audit_ai_check_id, succeeded=status == "completed"
+                )
         result = self._response(job)
         await self.db.commit()
         return result

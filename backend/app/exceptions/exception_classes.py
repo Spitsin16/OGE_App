@@ -62,3 +62,7 @@ class AuditNotFoundError(AppError):
 
 class AuditConfigurationError(AppError):
     status_code = 503
+
+
+class AuditAiCheckLimitError(AppError):
+    status_code = 409
