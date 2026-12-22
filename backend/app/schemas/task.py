@@ -67,3 +67,4 @@ class SubmitExamTaskRequest(BaseModel):
     exam_task_id: int
     answers: list[TaskAnswerRequest]
     training_item_id: int | None = None
+    audit_item_id: int | None = None

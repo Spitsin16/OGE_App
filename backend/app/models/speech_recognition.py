@@ -19,6 +19,9 @@ class SpeechRecognitionJob(Base):
     exam_task_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("exam_tasks.id"), nullable=False
     )
+    audit_ai_check_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("audit_ai_checks.id", ondelete="SET NULL")
+    )
     training_item_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("training_items.id")
     )

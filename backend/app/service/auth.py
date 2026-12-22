@@ -20,6 +20,8 @@ from backend.app.utils.tokens import (
     hash_refresh_token,
 )
 
+from backend.app.service.audit import AuditService
+
 
 class AuthService:
     def __init__(self, db: AsyncSession):
@@ -53,10 +55,25 @@ class AuthService:
             self.db.add(auth_session)
 
             access_token = create_access_token(user.id)
+            service = AuditService(self.db)
+            await service.create_audit(user.id)
             await self.db.commit()
-        except IntegrityError:
+        except IntegrityError as error:
             await self.db.rollback()
-            raise EmailAlreadyRegisteredError("Email already registered")
+
+            constraint = getattr(
+                error.orig, "constraint_name", None
+            ) or getattr(
+                getattr(error.orig, "__cause__", None), "constraint_name", None
+            )
+
+            if constraint == "users_email_key":
+                raise EmailAlreadyRegisteredError("Email already registered") from error
+
+            raise
+        except Exception:
+            await self.db.rollback()
+            raise
 
         return user, access_token, refresh_token
 

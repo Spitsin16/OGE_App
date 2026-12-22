@@ -5,6 +5,7 @@ from backend.app.models.task import ExamTask, Task
 from backend.app.models.training import Training, TrainingSelectionMode, TrainingItem
 from backend.app.models.task_attempt import TaskAttempt, ExamTaskResult
 from datetime import datetime, UTC
+from backend.app.service.training_ai import cancel_training_assessments
 from backend.app.utils.task_type import auto_check_task_types
 from backend.app.utils.max_score import get_max_score
 
@@ -214,6 +215,7 @@ class TrainingService:
         training.completed_at = datetime.now(UTC)
 
         try:
+            await cancel_training_assessments(self.db, training.id)
             await self.db.commit()
         except Exception:
             await self.db.rollback()

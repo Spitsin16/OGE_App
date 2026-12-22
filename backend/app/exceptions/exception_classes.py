@@ -1,30 +1,23 @@
 class AppError(Exception):
     status_code = 500
 
-
 class EmailAlreadyRegisteredError(AppError):
     status_code = 409
-
 
 class InvalidCredentialsError(AppError):
     status_code = 401
 
-
 class InactiveUserError(AppError):
     status_code = 403
-
 
 class InvalidRefreshTokenError(AppError):
     status_code = 401
 
-
 class InvalidAccessTokenError(AppError):
     status_code = 401
 
-
 class ProfileAlreadyExistsError(AppError):
     status_code = 409
-
 
 class ProfileNotFoundError(AppError):
     status_code = 404
@@ -58,3 +51,18 @@ class TrainingNotCompletedError(AppError):
 
 class AICheckUnavailableError(AppError):
     status_code = 502
+
+class AuditAlreadyExistError(AppError):
+    status_code = 409
+
+class AuditNotFoundError(AppError):
+    status_code = 404
+
+
+
+class AuditConfigurationError(AppError):
+    status_code = 503
+
+
+class AuditAiCheckLimitError(AppError):
+    status_code = 409

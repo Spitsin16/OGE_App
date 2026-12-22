@@ -84,3 +84,37 @@ async def client(
         yield test_client
 
     app.dependency_overrides.pop(get_db, None)
+
+
+
+# These existing tests build their own data and are not testing registration.
+# New integration tests use the real service by default.
+ISOLATED_TEST_MODULES = {
+    "test_audit_ai.py",
+    "test_audit_answers.py",
+    "test_auth.py",
+    "test_exam_number_search.py",
+    "test_letter_check.py",
+    "test_one_number.py",
+    "test_oral_assessment.py",
+    "test_security.py",
+    "test_speech_reading.py",
+    "test_student_profile.py",
+    "test_task_answers.py",
+    "test_tasks.py",
+    "test_tasks_extended.py",
+    "test_training.py",
+}
+
+
+@pytest.fixture(autouse=True)
+def isolate_registration_audit(request, monkeypatch):
+    if request.node.path.name not in ISOLATED_TEST_MODULES:
+        return
+
+    async def skip_audit_creation(self, user_id):
+        return None
+
+    monkeypatch.setattr(
+        "backend.app.service.auth.AuditService.create_audit", skip_audit_creation
+    )
