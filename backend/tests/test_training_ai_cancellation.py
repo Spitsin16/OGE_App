@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -8,6 +9,7 @@ from backend.app.database import get_db
 from backend.app.main import app
 from backend.app.models.audit import AuditAiCheck
 from backend.app.models.task_attempt import TaskAttempt
+from backend.app.scoring.profile_repository import calculate_knowledge_profile
 from backend.tests.conftest import TestSessionLocal
 from backend.tests.test_oral_assessment import make_task
 from backend.tests.test_registration_audit import seed_audit_sets
@@ -79,6 +81,7 @@ async def test_finishing_training_cancels_oral_assessment_and_releases_audit_slo
         )
         assert started.status_code == 202, started.text
         result_path = f"{result_base}/{started.json()['id']}"
+        before_finish = datetime.now(UTC)
 
         if number == 2:
             polled = await client.get(result_path, headers=auth)
@@ -110,6 +113,14 @@ async def test_finishing_training_cancels_oral_assessment_and_releases_audit_slo
         async with TestSessionLocal() as db:
             assert await db.scalar(select(func.count(TaskAttempt.id))) == 0
             assert await db.scalar(select(func.count(AuditAiCheck.id))) == 0
+
+            uid = user["user"]["id"]
+            prior = await calculate_knowledge_profile(db, uid, as_of=before_finish)
+            current = await calculate_knowledge_profile(db, uid, as_of=datetime.now(UTC))
+            skill = f"speaking_{number}"
+            assert dict(prior.by_skill[skill].exclusions) == {"pending": 1}
+            assert dict(current.by_skill[skill].exclusions) == {"skipped": 1}
+            assert current.by_skill[skill].performance is None
 
         retry = await client.post(submit_path, headers=auth, data=data, files=files)
         assert retry.status_code == 202, retry.text

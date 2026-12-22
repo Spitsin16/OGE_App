@@ -106,7 +106,7 @@ def oral_evidence(
 
     number, task_type = binding
     finished_at = job.scoring_finished_at
-    if finished_at is None and job.status in ("completed", "failed"):
+    if finished_at is None and job.status in ("completed", "failed", "cancelled"):
         # Pre-integration jobs did not store their result link or its availability.
         return None
 
@@ -130,6 +130,8 @@ def oral_evidence(
         return base
 
     evidence = replace(base, received_at=finished_at, revision=2)
+    if job.status == "cancelled":
+        return replace(evidence, status=Status.SKIPPED, substantive=False)
     if job.status == "failed":
         return replace(evidence, status=Status.TECHNICAL_FAILURE, substantive=False)
     if job.status != "completed" or result is None:
