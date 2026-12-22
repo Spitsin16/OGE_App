@@ -21,6 +21,11 @@ from backend.app.service.audit_ai import (
     release_audit_ai_check, reserve_audit_ai_check, settle_audit_ai_check, lock_audit_ai_reservation,
 )
 from backend.app.service.tasks import TaskService
+from backend.app.service.training_ai import (
+    CANCELLED_MESSAGE,
+    cancel_assessment,
+    lock_training_for_item,
+)
 from backend.app.utils import speechkit
 from backend.app.utils.reading_analysis import (
     compare_reading,
@@ -34,9 +39,10 @@ class SpeechReadingService:
         self.db = db
 
     async def _validate_training_item(
-        self, user_id: int, exam_task_id: int, training_item_id: int
+        self, user_id: int, exam_task_id: int, training_item_id: int,
+        *, lock: bool = False,
     ) -> None:
-        training = await self.db.scalar(
+        query = (
             select(Training)
             .join(TrainingItem, TrainingItem.training_id == Training.id)
             .where(
@@ -45,6 +51,9 @@ class SpeechReadingService:
                 TrainingItem.exam_task_id == exam_task_id,
             )
         )
+        if lock:
+            query = query.with_for_update(of=Training).execution_options(populate_existing=True)
+        training = await self.db.scalar(query)
         if training is None:
             raise InvalidTaskAnswersError(
                 "Training item not found or does not match the task"
@@ -69,6 +78,7 @@ class SpeechReadingService:
             "pending": "Запись отправлена на распознавание. Результат ещё готовится.",
             "completed": "Проверка завершена.",
             "failed": "SpeechKit не смог распознать запись. Попробуйте другую запись.",
+            "cancelled": CANCELLED_MESSAGE,
         }
         transcript = job.transcript if job.status == "completed" else None
         score = 2 if transcript and transcript.strip() else None
@@ -131,7 +141,7 @@ class SpeechReadingService:
         try:
             if training_item_id is not None:
                 await self._validate_training_item(
-                    user_id, exam_task_id, training_item_id
+                    user_id, exam_task_id, training_item_id, lock=True
                 )
             job = SpeechRecognitionJob(
                 user_id=user_id,
@@ -165,6 +175,7 @@ class SpeechReadingService:
         if job.status != "pending":
             return self._response(job)
         operation_id, reference = job.operation_id, job.reference_text
+        training_item_id = job.training_item_id
         # Status polling can take time; don't retain an open database transaction.
         await self.db.rollback()
         try:
@@ -173,6 +184,9 @@ class SpeechReadingService:
             raise AICheckUnavailableError(
                 "Speech recognition is temporarily unavailable"
             ) from error
+        training = None
+        if training_item_id is not None:
+            training = await lock_training_for_item(self.db, user_id, training_item_id)
         job = await self.db.scalar(
             select(SpeechRecognitionJob)
             .where(
@@ -180,24 +194,18 @@ class SpeechReadingService:
                 SpeechRecognitionJob.user_id == user_id,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if job is None:
             raise TaskNotFoundError("Reading analysis not found")
+        if job.status == "pending" and training is not None and training.completed_at is not None:
+            await cancel_assessment(self.db, job)
         if job.status == "pending" and status != "pending":
             job.status = status
             if status == "completed" and not (transcript or "").strip():
                 job.status = "failed"
             elif status == "completed":
                 if job.training_item_id is not None:
-                    training = await self.db.scalar(
-                        select(Training)
-                        .join(TrainingItem, TrainingItem.training_id == Training.id)
-                        .where(
-                            TrainingItem.id == job.training_item_id,
-                            Training.user_id == user_id,
-                        )
-                        .with_for_update(of=Training)
-                    )
                     if training is None:
                         raise InvalidTaskAnswersError("Training item not found")
                     await self._validate_training_item(

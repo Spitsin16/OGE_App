@@ -16,7 +16,6 @@ from backend.app.models.interview_question import InterviewQuestion
 from backend.app.models.oral_assessment import OralAssessment
 from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAttempt
-from backend.app.models.training import Training, TrainingItem
 from backend.app.schemas.oral_assessment import (
     InterviewEvaluation,
     MonologueEvaluation,
@@ -28,6 +27,11 @@ from backend.app.service.audit_ai import (
 )
 from backend.app.service.speech_reading import SpeechReadingService
 from backend.app.service.tasks import TaskService
+from backend.app.service.training_ai import (
+    CANCELLED_MESSAGE,
+    cancel_assessment,
+    lock_training_for_item,
+)
 from backend.app.utils import speechkit
 from backend.app.utils.oral_prompt import build_oral_prompt
 from backend.app.utils.oral_scoring import score_monologue
@@ -44,6 +48,7 @@ class OralAssessmentService:
         messages = {
             "pending": "Запись распознаётся и проверяется.",
             "failed": "Не удалось распознать запись. Попробуйте другую запись.",
+            "cancelled": CANCELLED_MESSAGE,
             "needs_retry": "Некоторые ответы не удалось распознать. Перезапишите указанные ответы.",
             "completed": "Предварительная оценка по расшифровке; произношение по аудио не оценивалось, распознавание может ошибаться.",
         }
@@ -147,7 +152,7 @@ class OralAssessmentService:
         try:
             if training_item_id is not None:
                 await SpeechReadingService(self.db)._validate_training_item(
-                    user_id, exam_task_id, training_item_id
+                    user_id, exam_task_id, training_item_id, lock=True
                 )
             job = OralAssessment(
                 user_id=user_id,
@@ -192,6 +197,7 @@ class OralAssessmentService:
             job.questions_snapshot,
             job.evaluation or {},
         )
+        training_item_id = job.training_item_id
         await self.db.rollback()
         try:
 
@@ -345,27 +351,24 @@ class OralAssessmentService:
             raise AICheckUnavailableError(
                 "Oral assessment is temporarily unavailable"
             ) from error
+        training = None
+        if training_item_id is not None:
+            training = await lock_training_for_item(self.db, user_id, training_item_id)
         job = await self.db.scalar(
             select(OralAssessment)
             .where(
                 OralAssessment.id == assessment_id, OralAssessment.user_id == user_id
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if job is None:
             raise TaskNotFoundError("Oral assessment not found")
+        if job.status == "pending" and training is not None and training.completed_at is not None:
+            await cancel_assessment(self.db, job)
         if job.status == "pending" and job.operation_ids == ids:
             if status == "completed":
                 if job.training_item_id is not None:
-                    training = await self.db.scalar(
-                        select(Training)
-                        .join(TrainingItem, TrainingItem.training_id == Training.id)
-                        .where(
-                            TrainingItem.id == job.training_item_id,
-                            Training.user_id == user_id,
-                        )
-                        .with_for_update(of=Training)
-                    )
                     if training is None:
                         raise InvalidTaskAnswersError("Training item not found")
                     await SpeechReadingService(self.db)._validate_training_item(
