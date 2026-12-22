@@ -64,3 +64,42 @@ Verified on 2026-12-20 against a disposable database on local PostgreSQL:
 and a partially measured monologue rubric). The SpeechKit tests use mocked
 HTTP responses; temporary placeholder Yandex settings were provided for them.
 No live Yandex service or real task bank was validated.
+
+## Stage 2 — letter and oral results (35–38)
+
+Use the combined internal read service to load all formats through the existing
+grading flows.
+
+```python
+from datetime import UTC, datetime
+
+from backend.app.database import SessionLocal
+from backend.app.scoring.profile_repository import calculate_knowledge_profile
+
+async with SessionLocal() as db:
+    profile = await calculate_knowledge_profile(db, user_id, as_of=datetime.now(UTC))
+```
+
+| Format | Evidence included in the knowledge profile |
+|---|---|
+| 35 — Letter | The four evaluated rubric scores. If a checked K1 is zero, only K1 is measured. A zero caused by minimum length or an empty answer produces no measured points. |
+| 36 — Read aloud | Submission and assessment status. The application still awards 2/2 on a usable transcript, while pronunciation remains unassessed in the profile. |
+| 37 — Interview | Only recorded positions with usable transcripts that passed the existing grading checks. Omitted questions have no diagnostic weight. |
+| 38 — Monologue | An available full provisional rubric based on the transcript, or an evaluated K1 of zero. It carries no pronunciation assessment. With positive K1 and an incomplete rubric the current scoring contract excludes the result. |
+
+Migration `e83db716ac42` adds explicit links from oral jobs to results and a
+terminal assessment time. Letter results retain the provenance of the zero
+and submission time. Earlier letters with positive K1 can still be scored
+from their stored rubric. Earlier letter zeros of unknown origin and oral
+results without explicit links provide no measured points.
+
+Oral snapshots use a stable scoring ID per job, in a range separate from
+PostgreSQL attempt IDs. Before completion an oral job yields a pending
+snapshot, including when a later finished job is read at an earlier `as_of`
+date. After a terminal recognition failure without a usable result, the job
+does not block a later attempt. A later successful poll of the same job reads
+the stored linked result. The public grading endpoints, exam totals and scoring
+configuration are preserved.
+
+This is an internal calculation. A public profile route, event-driven
+updates, a historical revision ledger and personalization are separate steps.

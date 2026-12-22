@@ -1,5 +1,6 @@
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,9 +12,10 @@ from backend.app.scoring import (
     Status,
     calculate_profile,
 )
+from backend.app.scoring.ai_adapter import oral_evidence
 
 
-START = datetime(2026, 9, 1, 12, tzinfo=timezone.utc)
+START = datetime(2026, 9, 1, 12, tzinfo=UTC)
 SKILL = "grammar_20_28"
 
 
@@ -123,17 +125,26 @@ def test_monologue_can_keep_measured_content_when_language_is_unreliable():
 
 
 @pytest.mark.parametrize(
-    ("task_type", "number", "positions", "criteria"),
+    ("backend_type", "number"),
     [
-        ("speaking_read_aloud", 1, (), (2,)),
-        ("speaking_interview", 2, (Position(1, 1),), ()),
-        ("speaking_monologue", 3, (), (3, 2, 2)),
+        ("speaking_read_aloud", 1),
+        ("speaking_interview", 2),
+        ("speaking_monologue", 3),
     ],
 )
-@pytest.mark.xfail(strict=True, reason="backend oral type names require explicit translation")
-def test_backend_oral_contract_needs_type_translation(task_type, number, positions, criteria):
-    evidence = replace(
-        answer(1, 0), task_type=task_type, exam_number=number,
-        positions=positions, criteria=criteria,
+def test_backend_oral_contract_translates_type_and_number(backend_type, number):
+    job = SimpleNamespace(
+        user_id=1,
+        id=1,
+        exam_number=number,
+        created_at=START,
+        scoring_finished_at=None,
+        status="pending",
+        training_item_id=None,
     )
+    task = SimpleNamespace(id=1, exam_part="oral", task_type=backend_type)
+    exam = SimpleNamespace(task_id=task.id, exam_number=number)
+    evidence = oral_evidence(job, task, exam, None, None, None, as_of=START)
+    assert evidence.task_type == f"speaking_{number}"
     assert evidence.exam_number == number + 35
+    assert evidence.status is Status.PENDING

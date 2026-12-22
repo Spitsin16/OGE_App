@@ -1,8 +1,8 @@
 """Translate trusted, synchronously graded written answers into engine snapshots."""
 from collections.abc import Iterable
-from re import fullmatch
 
 from .config import TASK_SPECS
+from .content_identity import content_identity
 from .evidence import AttemptEvidence, Position, Status
 
 CLOSED_TASK_TYPES = frozenset(name for name, spec in TASK_SPECS.items() if not spec.ai)
@@ -71,18 +71,10 @@ def closed_attempt_evidence(
     require(type(result.score) is int and result.score == sum(p.score for p in scored),
             "stored total conflicts with position grades")
 
-    if content_source is not None:
-        require(content_source.task_id == task.id, "content source mismatch")
-        sha = content_source.content_sha256
-        require(isinstance(sha, str) and fullmatch(r"[0-9a-fA-F]{64}", sha) is not None,
-                "invalid content hash")
-        version = sha.lower()
-        group = f"sha256:{version}"
-        policy = "exact_group_hash"
-    else:
-        group = f"legacy-task:{task.id}"
-        version = "legacy"
-        policy = "legacy_db_id"
+    try:
+        group, version, policy = content_identity(task.id, content_source)
+    except ValueError as error:
+        raise InvalidClosedEvidence(f"attempt {attempt.id}: {error}") from error
 
     return AttemptEvidence(
         user_id=user_id,

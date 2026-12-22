@@ -1,10 +1,12 @@
 import json
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import func, select
 
 from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import ExamTaskResult, LetterEvaluation, TaskAttempt, TaskItemAnswer
+from backend.app.scoring.profile_repository import calculate_knowledge_profile
 from backend.tests.test_training import create_training, headers, register
 
 pytestmark = pytest.mark.anyio
@@ -51,6 +53,9 @@ async def test_letter_saves_result_and_original_answer(client, db_session, monke
     saved = await client.get(f"/ai/letters/results/{body['exam_task_result_id']}", headers=headers(user))
     assert saved.status_code == 200
     assert saved.json() == body
+    profile = await calculate_knowledge_profile(db_session, user["user"]["id"], as_of=datetime.now(UTC))
+    assert profile.by_skill["writing_35"].performance == 90
+    assert profile.by_skill["writing_35"].measured_points == 10
     other = await register(client, "letter-other@example.com")
     assert (await client.get(f"/ai/letters/results/{body['exam_task_result_id']}", headers=headers(other))).status_code == 404
 
@@ -67,6 +72,10 @@ async def test_short_letter_no_ai_but_saved(client, db_session, monkeypatch):
     assert response.status_code == 200
     assert response.json()["total_score"] == 0
     assert await db_session.scalar(select(func.count(LetterEvaluation.id))) == 1
+    profile = await calculate_knowledge_profile(db_session, user["user"]["id"], as_of=datetime.now(UTC))
+    letter = profile.by_skill["writing_35"]
+    assert letter.performance is None and letter.evidence_count == 0
+    assert dict(letter.exclusions) == {"unreliable": 1}
 
 
 async def test_letter_in_training_and_duplicate(client, db_session, monkeypatch):
@@ -83,6 +92,10 @@ async def test_letter_in_training_and_duplicate(client, db_session, monkeypatch)
     assert response.status_code == 200
     assert response.json()["total_score"] == 0
     assert [response.json()[k] for k in ("k1", "k2", "k3", "k4")] == [0, 0, 0, 0]
+    profile = await calculate_knowledge_profile(db_session, user["user"]["id"], as_of=datetime.now(UTC))
+    letter = profile.by_skill["writing_35"]
+    assert letter.performance == 0 and letter.evidence_count == 1
+    assert letter.measured_points == 3 and letter.effective_tasks == pytest.approx(0.3)
     assert (await client.post("/ai/letters/check", headers=headers(user), json=payload)).status_code == 409
     assert (await client.post(f"/training/finish_training/{training['id']}", headers=headers(user))).status_code == 200
     result = await client.get(f"/training/get_training_result/{training['id']}", headers=headers(user))
