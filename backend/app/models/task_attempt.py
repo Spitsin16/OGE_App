@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import BigInteger, DateTime, Enum, ForeignKey, func, SmallInteger, UniqueConstraint, Text, Boolean, JSON
+from sqlalchemy import BigInteger, DateTime, Enum, ForeignKey, func, SmallInteger, UniqueConstraint, Text, Boolean, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.database import Base
@@ -139,6 +139,8 @@ class LetterEvaluation(Base):
     exam_task_result_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("exam_task_results.id"), unique=True, nullable=False
     )
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    scoring_basis: Mapped[str | None] = mapped_column(String(24))
     k1: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     k2: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     k3: Mapped[int] = mapped_column(SmallInteger, nullable=False)

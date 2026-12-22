@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 import io
 import wave
 
@@ -14,6 +15,7 @@ from backend.app.utils.reading_analysis import (
     estimate_text_match_score,
     validate_reading_audio,
 )
+from backend.app.scoring.profile_repository import calculate_knowledge_profile
 from backend.tests.test_training import create_training, headers, register
 
 pytestmark = pytest.mark.anyio
@@ -155,6 +157,10 @@ async def test_reading_starts_then_returns_saved_preliminary_result(
         await client.get(f"/ai/oral/reading/analyses/{job_id}", headers=headers(user))
     ).json() == body
     assert calls == ["start", "get"]
+    profile = await calculate_knowledge_profile(db_session, user["user"]["id"], as_of=datetime.now(UTC))
+    reading = profile.by_skill["speaking_1"]
+    assert reading.performance is None and reading.evidence_count == 0
+    assert dict(reading.exclusions) == {"unreliable": 1}
 
 
 async def test_pending_and_failed_recognition(client, db_session, monkeypatch):
@@ -189,6 +195,13 @@ async def test_pending_and_failed_recognition(client, db_session, monkeypatch):
         f"/ai/oral/reading/analyses/{job_id}", headers=headers(user)
     )
     assert failed.json()["status"] == "failed" and failed.json()["score"] is None
+
+    profile = await calculate_knowledge_profile(
+        db_session, user["user"]["id"], as_of=datetime.now(UTC)
+    )
+    reading = profile.by_skill["speaking_1"]
+    assert reading.performance is None
+    assert dict(reading.exclusions) == {"technical_failure": 1}
 
 
 async def test_invalid_audio_and_provider_errors_are_not_saved(

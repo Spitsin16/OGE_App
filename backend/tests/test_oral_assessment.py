@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
@@ -7,6 +8,7 @@ from backend.app.models.interview_question import InterviewQuestion
 from backend.app.models.oral_assessment import OralAssessment
 from backend.app.models.task import ExamTask, Task, TaskItem, TaskMaterial
 from backend.app.models.task_attempt import TaskAttempt
+from backend.app.scoring.profile_repository import calculate_knowledge_profile
 from backend.tests.test_speech_reading import wav_bytes
 from backend.tests.test_training import headers, register
 
@@ -156,6 +158,7 @@ async def test_interview_uses_saved_questions_and_marks_skipped_answers_zero(
     )
     assert response.status_code == 202, response.text
     assert calls == ["WAV"]
+    before_poll = datetime.now(UTC)
     result = await client.get(
         f"/ai/oral/assessments/{response.json()['id']}", headers=headers(user)
     )
@@ -168,6 +171,27 @@ async def test_interview_uses_saved_questions_and_marks_skipped_answers_zero(
     assert checked["questions_verified"] is False
     attempt = await db_session.scalar(select(TaskAttempt))
     assert attempt is not None and attempt.mode.value == "free_practice"
+
+    historical = await calculate_knowledge_profile(
+        db_session, user["user"]["id"], as_of=before_poll
+    )
+    assert historical.by_skill["speaking_2"].performance is None
+    assert dict(historical.by_skill["speaking_2"].exclusions) == {"pending": 1}
+
+    assert (await client.get(
+        f"/ai/oral/assessments/{response.json()['id']}", headers=headers(user)
+    )).json() == result.json()
+    profile = await calculate_knowledge_profile(db_session, user["user"]["id"], as_of=datetime.now(UTC))
+    interview = profile.by_skill["speaking_2"]
+    assert interview.performance == 100 and interview.evidence_count == 1
+    assert interview.measured_points == 1
+    assert interview.effective_tasks == pytest.approx(1 / 6, abs=1e-6)
+
+    other = await register(client, "interview-profile-other@example.com")
+    other_profile = await calculate_knowledge_profile(
+        db_session, other["user"]["id"], as_of=datetime.now(UTC)
+    )
+    assert other_profile.by_skill["speaking_2"].evidence_count == 0
 
 
 async def test_bad_audio_and_empty_recognition_do_not_create_false_score(
@@ -512,6 +536,13 @@ async def test_interview_retry_preserves_other_answers_and_training_result(
     assert summary.status_code == 200, summary.text
     assert summary.json()["total_score"] == 2 and summary.json()["max_score"] == 6
 
+    profile = await calculate_knowledge_profile(
+        db_session, user["user"]["id"], as_of=datetime.now(UTC)
+    )
+    interview = profile.by_skill["speaking_2"]
+    assert interview.evidence_count == 1 and interview.measured_points == 2
+    assert interview.performance == 100
+
 
 async def test_interview_caches_finished_transcripts_and_handles_rate_limit(
     client, db_session, monkeypatch
@@ -659,3 +690,11 @@ async def test_monologue_result_is_saved_and_counted_in_training(
     )
     assert summary.status_code == 200, summary.text
     assert summary.json()["total_score"] == score and summary.json()["max_score"] == 7
+    profile = await calculate_knowledge_profile(db_session, user["user"]["id"], as_of=datetime.now(UTC))
+    monologue = profile.by_skill["speaking_3"]
+    if uncertain:
+        assert monologue.performance is None and monologue.evidence_count == 0
+        assert dict(monologue.exclusions) == {"unreliable": 1}
+    else:
+        assert monologue.performance == pytest.approx(100 * 5 / 7, abs=0.0001)
+        assert monologue.measured_points == 7 and monologue.evidence_count == 1

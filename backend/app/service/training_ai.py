@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +30,7 @@ async def cancel_assessment(
     db: AsyncSession, job: OralAssessment | SpeechRecognitionJob
 ) -> None:
     job.status = "cancelled"
+    job.scoring_finished_at = datetime.now(UTC)
     if isinstance(job, OralAssessment):
         job.evaluation = None
     await settle_audit_ai_check(db, job.audit_ai_check_id, succeeded=False)

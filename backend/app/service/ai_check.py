@@ -1,4 +1,5 @@
 from asyncio import CancelledError
+from datetime import UTC, datetime
 
 import httpx
 from sqlalchemy import select
@@ -77,6 +78,7 @@ class AiService:
         self, user_id: int, task_id: int, exam_task_id: int,
         letter_text: str, training_item_id: int | None = None,
     ) -> LetterResponse:
+        submitted_at = datetime.now(UTC)
         exam_task = await TaskService(self.db).get_exam_task_in_group(task_id, exam_task_id)
         task = await self.db.get(Task, task_id)
         if task.exam_part != "written" or task.task_type != "writing_35" or exam_task.exam_number != 35:
@@ -100,7 +102,9 @@ class AiService:
         reservation_id = await reserve_audit_ai_check(self.db, user_id, "written", 35)
 
         try:
+            scoring_basis = "rubric"
             if not prepared["needs_ai_check"]:
+                scoring_basis = "under_min_words" if prepared["word_count"] else "empty"
                 result = LetterCheckResult(k1=0, k2=0, k3=0, k4=0, feedback=["Письмо содержит меньше 90 слов."])
             else:
                 prompt = build_letter_prompt(task_text, prepared["checked_text"])
@@ -132,6 +136,8 @@ class AiService:
             ))
             self.db.add(LetterEvaluation(
                 exam_task_result_id=exam_result.id,
+                submitted_at=submitted_at,
+                scoring_basis=scoring_basis,
                 k1=result.k1, k2=result.k2, k3=result.k3, k4=result.k4,
                 feedback=result.feedback,
             ))

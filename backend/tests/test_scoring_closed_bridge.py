@@ -1,0 +1,138 @@
+"""Integration with existing answer API and a disposable PostgreSQL test DB."""
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import func, select
+
+from backend.app.models.audit import Audit, AuditItem
+from backend.app.models.task import ExamTask, Task, TaskContentSource, TaskItem
+from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt, TaskItemAnswer
+from backend.app.scoring.closed_adapter import InvalidClosedEvidence
+from backend.app.scoring.closed_repository import calculate_closed_profile, load_closed_evidence
+from backend.tests.test_registration_audit import seed_audit_sets
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture(autouse=True)
+async def seeded_audit_sets(db_session):
+    await seed_audit_sets(db_session)
+
+
+async def register(client, email):
+    response = await client.post("/auth/register", json={"email": email, "password": "strong-password"})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def make_task(db, skill="grammar_20_28", number=20, count=1, sha=None):
+    task = Task(exam_part="written", task_type=skill, instruction="Synthetic test")
+    db.add(task)
+    await db.flush()
+    exam = ExamTask(task_id=task.id, exam_number=number)
+    db.add(exam)
+    await db.flush()
+    items = [TaskItem(task_id=task.id, exam_task_id=exam.id, exam_number=number,
+                      position=i+11, prompt="Synthetic", correct_answers=["yes"])
+             for i in range(count)]
+    db.add_all(items)
+    if sha:
+        db.add(TaskContentSource(task_id=task.id, source="synthetic", external_id=str(task.id),
+                                 content_sha256=sha, review_data={}))
+    await db.commit()
+    return task, exam, items
+
+
+async def submit(client, user, task, exam, items, values, **extra):
+    response = await client.post(
+        "/answer_task/answer", headers={"Authorization": f"Bearer {user['access_token']}"},
+        json={"task_id": task.id, "exam_task_id": exam.id,
+              "answers": [{"task_item_id": item.id, "answer": value}
+                          for item, value in zip(items, values)], **extra},
+    )
+    assert response.status_code == 200, response.text
+
+
+async def counts(db):
+    return tuple([await db.scalar(select(func.count(model.id)))
+                  for model in (TaskAttempt, ExamTaskResult, TaskItemAnswer)])
+
+
+@pytest.mark.parametrize("submitted_as_audit", [True, False])
+async def test_real_audit_and_free_attempt_count_once_and_isolate_users(
+    client, db_session, submitted_as_audit
+):
+    user = await register(client, "engine-first@example.com")
+    other = await register(client, "engine-second@example.com")
+    uid = user["user"]["id"]
+    task, exam, items = await make_task(db_session, sha="a"*64)
+    audit = await db_session.scalar(select(Audit).where(Audit.user_id == uid))
+    item = await db_session.scalar(
+        select(AuditItem)
+        .where(
+            AuditItem.audit_id == audit.id,
+            AuditItem.exam_part == "written",
+            AuditItem.exam_number == exam.exam_number,
+        )
+        .order_by(AuditItem.id)
+        .limit(1)
+    )
+    context = {"audit_item_id": item.id} if submitted_as_audit else {}
+    await submit(client, user, task, exam, items, ["wrong"], **context)
+    await submit(client, user, task, exam, items, ["yes"])
+    await submit(client, other, task, exam, items, ["yes"])
+
+    now = datetime.now(UTC)
+    before = await counts(db_session)
+    evidence = await load_closed_evidence(db_session, uid, as_of=now)
+    assert len(evidence) == 2
+    assert [ev.mode for ev in evidence] == [
+        "audit" if submitted_as_audit else "free_practice", "free_practice"
+    ]
+    await db_session.refresh(item)
+    assert item.attempt_id == evidence[0].attempt_id
+    profile = await calculate_closed_profile(db_session, uid, as_of=now)
+    skill = profile.by_skill["grammar_20_28"]
+    assert skill.performance == 0.0
+    assert skill.evidence_count == 1
+    assert skill.signal == "collect_evidence"
+    assert dict(skill.exclusions)["repeat"] == 1
+    assert (await calculate_closed_profile(db_session, other["user"]["id"], as_of=now)
+            ).by_skill["grammar_20_28"].performance == 100.0
+    assert all(profile.by_skill[key].performance is None for key in
+               ("writing_35", "speaking_1", "speaking_2", "speaking_3"))
+    assert not await load_closed_evidence(db_session, uid, as_of=now - timedelta(days=1))
+    assert await counts(db_session) == before == (3, 3, 3)
+
+
+@pytest.mark.parametrize("skill,number,size", [
+    ("listening_1_4", 1, 1), ("listening_5", 5, 5), ("listening_6_11", 6, 1),
+    ("reading_12", 12, 6), ("reading_13_19", 13, 1), ("grammar_20_28", 20, 1),
+    ("word_formation_29_34", 29, 1),
+])
+async def test_all_closed_skill_types(client, db_session, skill, number, size):
+    user = await register(client, "engine-closed@example.com")
+    task, exam, items = await make_task(db_session, skill, number, size)
+    # First position wrong, remaining positions skipped.
+    await submit(client, user, task, exam, items, ["wrong"])
+    uid = user["user"]["id"]
+    ev, = await load_closed_evidence(db_session, uid, as_of=datetime.now(UTC))
+    assert ev.exam_number == number
+    assert ev.task_type == skill
+    assert ev.measured_max == 1 and ev.measured_score == 0
+    assert ev.coverage == 1/size
+    score = (await calculate_closed_profile(db_session, uid, as_of=datetime.now(UTC))).by_skill[skill]
+    assert score.performance == 0.0 and score.signal == "collect_evidence"
+
+
+async def test_corrupt_extra_answer_fails_closed(client, db_session):
+    user = await register(client, "engine-corrupt@example.com")
+    task, exam, items = await make_task(db_session)
+    _, _, foreign_items = await make_task(db_session)
+    await submit(client, user, task, exam, items, ["yes"])
+    result = await db_session.scalar(select(ExamTaskResult))
+    db_session.add(TaskItemAnswer(exam_task_result_id=result.id,
+                                  task_item_id=foreign_items[0].id, answer="yes", is_correct=True))
+    await db_session.commit()
+    with pytest.raises(InvalidClosedEvidence, match="unrelated answer row"):
+        await load_closed_evidence(db_session, user["user"]["id"], as_of=datetime.now(UTC))

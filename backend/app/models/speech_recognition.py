@@ -19,6 +19,10 @@ class SpeechRecognitionJob(Base):
     exam_task_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("exam_tasks.id"), nullable=False
     )
+    exam_task_result_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("exam_task_results.id"), unique=True
+    )
+    scoring_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     audit_ai_check_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("audit_ai_checks.id", ondelete="SET NULL")
     )

@@ -1,4 +1,5 @@
 from asyncio import CancelledError
+from datetime import UTC, datetime
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -220,19 +221,21 @@ class SpeechReadingService:
                 )
                 self.db.add(attempt)
                 await self.db.flush()
-                self.db.add(
-                    ExamTaskResult(
-                        attempt_id=attempt.id,
-                        exam_task_id=job.exam_task_id,
-                        score=2,
-                        max_score=2,
-                    )
+                exam_result = ExamTaskResult(
+                    attempt_id=attempt.id,
+                    exam_task_id=job.exam_task_id,
+                    score=2,
+                    max_score=2,
                 )
+                self.db.add(exam_result)
+                await self.db.flush()
+                job.exam_task_result_id = exam_result.id
                 exam_task = await self.db.get(ExamTask, job.exam_task_id)
                 task = await self.db.get(Task, job.task_id)
                 await AuditService(self.db).record_attempt(user_id, exam_task, task, attempt)
                 job.transcript = transcript
                 job.differences = compare_reading(reference, transcript or "")
+            job.scoring_finished_at = datetime.now(UTC)
             await settle_audit_ai_check(
                 self.db, job.audit_ai_check_id, succeeded=job.status == "completed"
             )

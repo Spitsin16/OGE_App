@@ -1,4 +1,5 @@
 from asyncio import CancelledError
+from datetime import UTC, datetime
 import asyncio
 import re
 
@@ -383,14 +384,15 @@ class OralAssessmentService:
                 )
                 self.db.add(attempt)
                 await self.db.flush()
-                self.db.add(
-                    ExamTaskResult(
-                        attempt_id=attempt.id,
-                        exam_task_id=job.exam_task_id,
-                        score=evaluation["score"],
-                        max_score=evaluation["max_score"],
-                    )
+                exam_result = ExamTaskResult(
+                    attempt_id=attempt.id,
+                    exam_task_id=job.exam_task_id,
+                    score=evaluation["score"],
+                    max_score=evaluation["max_score"],
                 )
+                self.db.add(exam_result)
+                await self.db.flush()
+                job.exam_task_result_id = exam_result.id
                 if evaluation["score"] is not None:
                     exam_task = await self.db.get(ExamTask, job.exam_task_id)
                     task = await self.db.get(Task, job.task_id)
@@ -398,6 +400,7 @@ class OralAssessmentService:
             job.status = status
             job.evaluation = evaluation
             if status in ("completed", "failed"):
+                job.scoring_finished_at = datetime.now(UTC)
                 await settle_audit_ai_check(
                     self.db, job.audit_ai_check_id, succeeded=status == "completed"
                 )
