@@ -43,7 +43,7 @@ class OralAssessmentResponse(BaseModel):
     exam_task_id: int
     training_item_id: int | None
     exam_number: Literal[2, 3]
-    status: Literal["pending", "completed", "failed", "needs_retry"]
+    status: Literal["pending", "completed", "failed", "needs_retry", "cancelled"]
     result: dict | None
     is_final: bool = False
     message: str
