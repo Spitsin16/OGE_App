@@ -136,3 +136,49 @@ async def test_corrupt_extra_answer_fails_closed(client, db_session):
     await db_session.commit()
     with pytest.raises(InvalidClosedEvidence, match="unrelated answer row"):
         await load_closed_evidence(db_session, user["user"]["id"], as_of=datetime.now(UTC))
+
+
+async def test_completed_audit_baseline_uses_real_link_and_separates_later_practice(client, db_session):
+    from backend.app.scoring.profile_repository import calculate_knowledge_profile
+
+    user = await register(client, "engine-phase@example.com")
+    uid = user["user"]["id"]
+    now = datetime.now(UTC)
+    completed = now - timedelta(days=8)
+    # Free-practice submissions can fill an AuditItem while the audit is open.
+    for index in range(4):
+        task, exam, items = await make_task(db_session, number=20+index)
+        await submit(client, user, task, exam, items, ["wrong"])
+    audit = await db_session.scalar(select(Audit).where(Audit.user_id == uid))
+    linked_ids = set((await db_session.scalars(select(AuditItem.attempt_id).where(
+        AuditItem.audit_id == audit.id, AuditItem.attempt_id.is_not(None)
+    ))).all())
+    assert len(linked_ids) == 4
+    attempts = (await db_session.scalars(select(TaskAttempt).where(TaskAttempt.user_id == uid))).all()
+    assert all(a.mode.value == "free_practice" for a in attempts)
+    for attempt in attempts:
+        attempt.created_at = completed - timedelta(hours=1)
+    audit.status = "completed"
+    audit.completed_at = completed
+    await db_session.commit()
+    assert (await calculate_closed_profile(db_session, uid, as_of=completed-timedelta(seconds=1))).audit_completed_at is None
+
+    for index in range(16):
+        task, exam, items = await make_task(db_session, number=20+index%9)
+        await submit(client, user, task, exam, items, ["yes"])
+        attempt = await db_session.scalar(select(TaskAttempt).where(TaskAttempt.task_id == task.id))
+        attempt.created_at = now - timedelta(days=index//4)
+        await db_session.commit()
+
+    snapshot = datetime.now(UTC)
+    before = await counts(db_session)
+    closed = await calculate_closed_profile(db_session, uid, as_of=snapshot)
+    full = await calculate_knowledge_profile(db_session, uid, as_of=snapshot)
+    skill = full.by_skill["grammar_20_28"]
+    assert full.audit_completed_at == closed.audit_completed_at == completed
+    assert skill == closed.by_skill["grammar_20_28"]
+    assert skill.baseline_kind == "completed_audit"
+    assert skill.baseline_performance == 0
+    assert skill.comparison_performance == 100
+    assert skill.comparison_ready and skill.signal == "verify_progress"
+    assert await counts(db_session) == before

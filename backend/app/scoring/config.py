@@ -4,7 +4,7 @@ from math import isfinite
 from types import MappingProxyType
 from typing import Final
 
-VERSION: Final = "2.2.0"
+VERSION: Final = "2.3.0"
 
 @dataclass(frozen=True, slots=True)
 class TaskSpec:
@@ -61,6 +61,8 @@ class ScoringConfig:
     study_day_utc_offset_hours: int = 3
     # Freshness measures the age of the evidence, not knowledge retention.
     freshness_half_life_days: float = 30.0
+    # A threshold crossing alone is not material disagreement.
+    diagnostic_disagreement_delta: float = 0.05
 
     def __post_init__(self):
         for name in ("half_life_days", "effective_tasks_target", "dependent_group_cap", "daily_cap", "diagnostic_min_effective_tasks", "freshness_half_life_days"):
@@ -82,9 +84,10 @@ class ScoringConfig:
             raise ValueError("mastery requires spaced evidence")
         if self.min_trend_days < 4 or self.min_stability_days < 2 or self.recurring_error_groups < 2:
             raise ValueError("trend/stability/recurring errors require independent observations")
-        v = self.diagnostic_progress_delta
-        if type(v) not in (int, float) or not isfinite(v) or not 0 < v <= 1:
-            raise ValueError("diagnostic_progress_delta must be in (0, 1]")
+        for name in ("diagnostic_progress_delta", "diagnostic_disagreement_delta"):
+            v = getattr(self, name)
+            if type(v) not in (int, float) or not isfinite(v) or not 0 < v <= 1:
+                raise ValueError(f"{name} must be in (0, 1]")
         for name in ("mastery_accuracy", "mastery_recent_accuracy", "mastery_stability"):
             v = getattr(self, name)
             if type(v) not in (int, float) or not isfinite(v) or not 0 <= v <= 1:

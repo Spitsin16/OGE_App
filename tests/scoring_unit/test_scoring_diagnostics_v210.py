@@ -121,7 +121,7 @@ def test_action_and_measurement_invariants_across_all_skills(seed):
         if a.sufficient_evidence:
             assert a.signal != Signal.COLLECT_EVIDENCE
         if a.signal == Signal.RECOVER_SKILL:
-            assert a.recent_diagnostic_ready and a.sufficient_evidence
+            assert a.recent_diagnostic_ready and a.baseline_strong and a.comparison_ready
         if a.signal == Signal.VERIFY_PROGRESS:
             assert a.recent_diagnostic_ready
         if not a.diagnostic_ready:
@@ -136,7 +136,7 @@ def test_recent_80_percent_does_not_imply_improvement_over_stronger_history():
     a = score([*old,*new])
     assert 80 < a.performance < 85 and 80 < a.balanced_performance < 85
     assert a.recent_performance == 80 and a.recent_diagnostic_ready
-    assert a.signal == Signal.IMPROVE_SKILL
+    assert a.signal == Signal.CONSOLIDATE_SKILL
 
 
 def test_old_mass_cannot_substitute_for_current_diagnostic_mass():
@@ -145,4 +145,4 @@ def test_old_mass_cannot_substitute_for_current_diagnostic_mass():
     a = score([*old,*new], "reading_12")
     assert a.effective_tasks > 3 and a.distinct_groups == 2
     assert a.diagnostic_effective_tasks < 1 and not a.diagnostic_ready
-    assert a.signal == Signal.COLLECT_EVIDENCE
+    assert a.signal == Signal.REFRESH_EVIDENCE

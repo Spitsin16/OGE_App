@@ -91,7 +91,7 @@ def test_new_config_version_and_serialized_freshness():
     history = [row(1,1,age=30)]
     a = calculate_profile(1,history,as_of=NOW)
     b = calculate_profile(1,history,as_of=NOW,config=ScoringConfig(freshness_half_life_days=60))
-    assert a.model_version == "2.2.0"
+    assert a.model_version == "2.3.0"
     assert a.policy_id != b.policy_id
     assert a.to_dict()["skills"][SKILL]["freshness"] == 50
     assert b.to_dict()["skills"][SKILL]["freshness"] == pytest.approx(70.7107,abs=.0001)
