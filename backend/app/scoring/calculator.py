@@ -21,6 +21,9 @@ class SkillScore:
     # The capped diagnostic cross-check is not the observed performance.
     balanced_performance: float | None
     confidence: float
+    # Recency of the accepted evidence; independent of correctness and not
+    # a probability of remembering or a second diagnostic threshold.
+    freshness: float | None
     diagnostic_ready: bool
     mastery_status: MasteryStatus
     signal: DiagnosticSignal
@@ -212,6 +215,15 @@ def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counte
     performance = _avg(samples, balanced=False)
     balanced_performance = _avg(samples)
     mass = fsum(s.weight for s in samples)
+    # Average the recency factor over the same dependency/day capped
+    # evidence mass. A lone new result cannot reset a substantial old history
+    # to 100%; repeats and ungraded attempts never enter this calculation.
+    # At unchanged evidence, the factors halve after every 30 days by
+    # default, while the common performance weight decay cancels out.
+    freshness = (
+        fsum((s.weight / mass) * exp2(-s.age_days / cfg.freshness_half_life_days)
+             for s in samples) if mass > 0 else None
+    )
     diversity = [s for s in samples if s.age_days <= cfg.diversity_window_days]
     groups = {s.ev.group_key for s in diversity}
     days = sorted({s.day for s in diversity})
@@ -340,6 +352,7 @@ def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counte
         performance=_pct(performance),
         balanced_performance=_pct(balanced_performance),
         confidence=_pct(confidence),
+        freshness=_pct(freshness),
         mastery_status=status,
         diagnostic_ready=diagnostic_ready,
         signal=diagnostic_signal(

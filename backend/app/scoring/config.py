@@ -4,7 +4,7 @@ from math import isfinite
 from types import MappingProxyType
 from typing import Final
 
-VERSION: Final = "2.1.0"
+VERSION: Final = "2.2.0"
 
 @dataclass(frozen=True, slots=True)
 class TaskSpec:
@@ -59,9 +59,11 @@ class ScoringConfig:
     recurring_error_groups: int = 2
     # Fixed versioned calendar: not client-controlled; UTC+3 for the Russian MVP.
     study_day_utc_offset_hours: int = 3
+    # Freshness measures the age of the evidence, not knowledge retention.
+    freshness_half_life_days: float = 30.0
 
     def __post_init__(self):
-        for name in ("half_life_days", "effective_tasks_target", "dependent_group_cap", "daily_cap", "diagnostic_min_effective_tasks"):
+        for name in ("half_life_days", "effective_tasks_target", "dependent_group_cap", "daily_cap", "diagnostic_min_effective_tasks", "freshness_half_life_days"):
             v = getattr(self, name)
             if type(v) not in (int, float) or not isfinite(v) or v <= 0:
                 raise ValueError(f"{name} must be finite and positive")
