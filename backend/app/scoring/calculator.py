@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from json import dumps
-from math import exp2, fsum, sqrt
+from math import exp2, fsum
 from types import MappingProxyType
 from typing import Iterable, Mapping
 
@@ -35,6 +35,11 @@ class SkillScore:
     distinct_groups: int
     span_days: int
     recent_distinct_days: int
+    recent_distinct_groups: int
+    recent_effective_tasks: float
+    recent_diagnostic_ready: bool
+    diagnostic_effective_tasks: float
+    evidence_flags: tuple[str, ...]
     independent_count: int
     unknown_assistance_count: int
     repeated_errors: tuple[str, ...]
@@ -193,6 +198,14 @@ def _pct(v: float | None) -> float | None:
     return None if v is None else round(max(0.0, min(1.0, v)) * 100, 4)
 
 
+
+def _below(value: float | None, target: float) -> bool:
+    # Do not let machine roundoff at an exact threshold create opposite
+    # diagnostic decisions for mathematically equal raw and balanced scores.
+    # This tolerance is many orders smaller than the public display unit.
+    return value is None or value < target - 1e-12
+
+
 def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counter,
                      as_of: datetime, cfg: ScoringConfig) -> SkillScore:
     samples = _samples(events, as_of, cfg)
@@ -205,9 +218,17 @@ def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counte
     span = (days[-1] - days[0]).days if days else 0
     recent = [s for s in samples if s.age_days <= cfg.recent_days]
     recent_days = len({s.day for s in recent})
+    recent_groups = len({s.ev.group_key for s in recent})
+    recent_mass = fsum(s.weight for s in recent)
+    diagnostic_mass = fsum(s.weight for s in diversity)
+    recent_ready = (
+        recent_days >= cfg.min_recent_days
+        and recent_groups >= cfg.diagnostic_min_groups
+        and recent_mass >= cfg.diagnostic_min_effective_tasks
+    )
     recent_accuracy = _avg(recent, balanced=False)
     recent_balanced_accuracy = _avg(recent)
-    diagnostic_ready = (mass >= cfg.diagnostic_min_effective_tasks and
+    diagnostic_ready = (diagnostic_mass >= cfg.diagnostic_min_effective_tasks and
                         len(groups) >= cfg.diagnostic_min_groups)
     confidence = min(1.0, mass / cfg.effective_tasks_target,
                      (len(days) + 1) / (cfg.min_days + 1),
@@ -219,19 +240,27 @@ def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counte
         by_day[s.day].append(s)
     daily = [(day, _avg(by_day[day]), fsum(s.weight for s in by_day[day])) for day in days]
     stability = None
-    if len(daily) >= cfg.min_stability_days:
+    if len(daily) >= cfg.min_stability_days and diagnostic_ready:
         # Weighted variability of daily accuracy, not accuracy itself.
         total = fsum(w for _, _, w in daily)
         mu = fsum(x * w for _, x, w in daily) / total
         variance = fsum(w * (x - mu) ** 2 for _, x, w in daily) / total
-        stability = max(0.0, 1.0 - 2.0 * sqrt(variance))
+        # On [0,1] variance is at most 1/4. The squared dispersion penalty
+        # removes the square-root cliff on a small number of isolated slips.
+        # This is a conservative MVP heuristic, not a calibrated probability.
+        stability = max(0.0, 1.0 - 4.0 * variance)
     trend = None
     if len(daily) >= cfg.min_trend_days:
         midpoint = len(daily) // 2
         old_days = {d for d, _, _ in daily[:midpoint]}
         new_days = {d for d, _, _ in daily[midpoint:]}
-        trend = (_avg([s for s in diversity if s.day in new_days]) -
-                 _avg([s for s in diversity if s.day in old_days])) * 100
+        old = [s for s in diversity if s.day in old_days]
+        new = [s for s in diversity if s.day in new_days]
+        # Both halves must have diagnostic mass and independent groups.
+        if all(fsum(s.weight for s in half) >= cfg.diagnostic_min_effective_tasks
+               and len({s.ev.group_key for s in half}) >= cfg.diagnostic_min_groups
+               for half in (old, new)):
+            trend = (_avg(new) - _avg(old)) * 100
 
     tags = Counter(tag for s in samples for tag in s.ev.error_tags)
     error_groups = defaultdict(set)
@@ -253,17 +282,21 @@ def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counte
     sufficient = not blockers
     if not sufficient:
         confidence = min(confidence, 0.999999)
-    if performance is None or performance < cfg.mastery_accuracy:
+    if _below(performance, cfg.mastery_accuracy):
         blockers.append("accuracy")
-    if balanced_performance is None or balanced_performance < cfg.mastery_accuracy:
+    if _below(balanced_performance, cfg.mastery_accuracy):
         blockers.append("balanced_accuracy")
     if recent_days < cfg.min_recent_days:
         blockers.append("recent_days")
-    if recent_accuracy is None or recent_accuracy < cfg.mastery_recent_accuracy:
+    if recent_groups < cfg.diagnostic_min_groups:
+        blockers.append("recent_distinct_groups")
+    if recent_mass < cfg.diagnostic_min_effective_tasks:
+        blockers.append("recent_effective_tasks")
+    if _below(recent_accuracy, cfg.mastery_recent_accuracy):
         blockers.append("recent_accuracy")
-    if recent_balanced_accuracy is None or recent_balanced_accuracy < cfg.mastery_recent_accuracy:
+    if _below(recent_balanced_accuracy, cfg.mastery_recent_accuracy):
         blockers.append("balanced_recent_accuracy")
-    if stability is None or stability < cfg.mastery_stability:
+    if _below(stability, cfg.mastery_stability):
         blockers.append("stability")
     if repeated_errors:
         blockers.append("recurring_errors")
@@ -277,6 +310,31 @@ def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counte
     else:
         status = MasteryStatus.CONFIRMED
 
+    last_evidence_at = max((s.ev.submitted_at for s in samples), default=None)
+    stale = last_evidence_at is not None and (
+        (as_of - last_evidence_at).total_seconds() > cfg.recent_days * 86400
+    )
+    recent_improved = (
+        performance is not None and balanced_performance is not None
+        and recent_accuracy is not None and recent_balanced_accuracy is not None
+        and not _below(recent_accuracy - performance, cfg.diagnostic_progress_delta)
+        and not _below(recent_balanced_accuracy - balanced_performance, cfg.diagnostic_progress_delta)
+    )
+    flags = []
+    if not samples:
+        flags.append("no_usable_evidence")
+    if not recent_ready:
+        flags.append("recent_evidence_insufficient")
+    if not diagnostic_ready:
+        flags.append("diagnostic_evidence_insufficient")
+    if any(s.ev.assistance is Assistance.UNKNOWN for s in samples):
+        flags.append("unknown_assistance")
+    # These are historical exclusion indicators, not a claim that the
+    # assessment service is currently unavailable. Capabilities are separate.
+    for key in ("pending", "unreliable", "technical_failure", "repeat", "assisted", "solution_seen", "skipped"):
+        if excluded[key]:
+            flags.append(f"excluded_{key}")
+
     return SkillScore(
         skill=skill,
         performance=_pct(performance),
@@ -284,8 +342,10 @@ def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counte
         confidence=_pct(confidence),
         mastery_status=status,
         diagnostic_ready=diagnostic_ready,
-        signal=diagnostic_signal(performance, status, cfg.mastery_accuracy,
-                                 ready=diagnostic_ready, balanced_performance=balanced_performance),
+        signal=diagnostic_signal(
+            status, blockers, ready=diagnostic_ready, recent_ready=recent_ready,
+            sufficient=sufficient, stale=stale, recent_improved=recent_improved,
+        ),
         stability=_pct(stability),
         trend_pp=round(trend, 4) if trend is not None else None,
         recent_performance=_pct(recent_accuracy),
@@ -297,13 +357,18 @@ def _calculate_skill(skill: str, events: list[AttemptEvidence], excluded: Counte
         distinct_groups=len(groups),
         span_days=span,
         recent_distinct_days=recent_days,
+        recent_distinct_groups=recent_groups,
+        recent_effective_tasks=round(recent_mass, 6),
+        recent_diagnostic_ready=recent_ready,
+        diagnostic_effective_tasks=round(diagnostic_mass, 6),
+        evidence_flags=tuple(flags),
         independent_count=sum(s.ev.assistance is Assistance.INDEPENDENT for s in samples),
         unknown_assistance_count=sum(s.ev.assistance is Assistance.UNKNOWN for s in samples),
         repeated_errors=repeated_errors,
         error_counts=tuple(sorted(tags.items())),
         exclusions=tuple(sorted(excluded.items())),
         mastery_blockers=tuple(blockers),
-        last_evidence_at=max((s.ev.submitted_at for s in samples), default=None),
+        last_evidence_at=last_evidence_at,
     )
 
 
@@ -317,7 +382,7 @@ def calculate_profile(user_id: int, events: Iterable[AttemptEvidence], *,
     as_of = utc(as_of)
     latest = _latest_snapshots(user_id, events, as_of)
     evidence, exclusions = _collect(latest)
-    policy = sha256(dumps(asdict(config), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    policy = sha256(dumps({"model_version": VERSION, "config": asdict(config)}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return KnowledgeProfile(
         user_id, as_of, VERSION, policy,
         tuple(_calculate_skill(s, evidence[s], exclusions[s], as_of, config) for s in SKILLS)

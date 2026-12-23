@@ -4,7 +4,7 @@ from math import isfinite
 from types import MappingProxyType
 from typing import Final
 
-VERSION: Final = "2.0.1"
+VERSION: Final = "2.1.0"
 
 @dataclass(frozen=True, slots=True)
 class TaskSpec:
@@ -50,6 +50,7 @@ class ScoringConfig:
     # Minimum preliminary evidence, less strict than mastery requirements.
     diagnostic_min_effective_tasks: float = 3.0
     diagnostic_min_groups: int = 2
+    diagnostic_progress_delta: float = 0.05
     mastery_accuracy: float = 0.85
     mastery_recent_accuracy: float = 0.80
     mastery_stability: float = 0.80
@@ -79,6 +80,9 @@ class ScoringConfig:
             raise ValueError("mastery requires spaced evidence")
         if self.min_trend_days < 4 or self.min_stability_days < 2 or self.recurring_error_groups < 2:
             raise ValueError("trend/stability/recurring errors require independent observations")
+        v = self.diagnostic_progress_delta
+        if type(v) not in (int, float) or not isfinite(v) or not 0 < v <= 1:
+            raise ValueError("diagnostic_progress_delta must be in (0, 1]")
         for name in ("mastery_accuracy", "mastery_recent_accuracy", "mastery_stability"):
             v = getattr(self, name)
             if type(v) not in (int, float) or not isfinite(v) or not 0 <= v <= 1:
