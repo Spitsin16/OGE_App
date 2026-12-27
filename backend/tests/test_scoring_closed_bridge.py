@@ -77,6 +77,10 @@ async def test_real_audit_and_free_attempt_count_once_and_isolate_users(
         .order_by(AuditItem.id)
         .limit(1)
     )
+    suggested_exam = await db_session.get(ExamTask, item.suggested_exam_task_id)
+    suggested_task = await db_session.get(Task, suggested_exam.task_id)
+    suggested_task.task_type = task.task_type
+    await db_session.commit()
     context = {"audit_item_id": item.id} if submitted_as_audit else {}
     await submit(client, user, task, exam, items, ["wrong"], **context)
     await submit(client, user, task, exam, items, ["yes"])

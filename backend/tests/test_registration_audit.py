@@ -252,7 +252,8 @@ async def test_registered_audit_finishes_with_only_graded_points(client, db_sess
                         position=1, prompt="She ... yesterday.", correct_answers=["went"])
     db_session.add(question)
     audit = await db_session.get(Audit, current["audit_id"])
-    audit.ends_at = datetime.now(UTC) - timedelta(minutes=1)
+    audit.started_at = datetime.now(UTC) - timedelta(days=6)
+    audit.ends_at = audit.started_at + timedelta(days=3)
     await db_session.commit()
     assert (await client.get("/audit/check_tasks", headers=headers)).json()["status"] == "waiting_for_answer"
     answer = await client.post("/answer_task/answer", headers=headers, json={
