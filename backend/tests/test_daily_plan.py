@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -12,6 +13,8 @@ from backend.app.models.task_attempt import (
 )
 from backend.app.models.training import Training
 from backend.app.models.user import User
+from backend.app.schemas.theory import load_theory_lessons
+from backend.app.scoring.config import TASK_SPECS
 from backend.app.service.daily_plan import DailyPlanService
 from backend.app.utils.max_score import get_max_score
 
@@ -26,7 +29,14 @@ async def add_user(db, email):
     return user.id
 
 
-async def add_group(db, task_type="grammar_20_28", numbers=(20,), audio=False, slots=1):
+async def add_group(
+    db,
+    task_type="grammar_20_28",
+    numbers=(20,),
+    audio=False,
+    slots=1,
+    duration_seconds=None,
+):
     task = Task(exam_part="written", task_type=task_type, instruction="Practice")
     db.add(task)
     await db.flush()
@@ -36,6 +46,7 @@ async def add_group(db, task_type="grammar_20_28", numbers=(20,), audio=False, s
                 task_id=task.id,
                 material_type="audio",
                 file_path="media/listening/test.mp3",
+                duration_seconds=duration_seconds,
             )
         )
     entries = []
@@ -104,7 +115,7 @@ async def test_daily_preview_keeps_grouped_audio_whole_and_fits_budget(
     expected = {}
     for _ in range(8):
         group_id, entries = await add_group(
-            db_session, "listening_1_4", (1, 2, 3, 4), audio=True
+            db_session, "listening_1_4", (1, 2, 3, 4), audio=True, duration_seconds=435
         )
         expected[group_id] = tuple(exam.id for exam, _ in entries)
     await add_group(db_session, "listening_1_4", (1, 2, 3, 4))
@@ -144,6 +155,8 @@ async def test_preview_uses_new_results_and_leaves_other_users_errors_out(db_ses
     assert {group.task_id for group in practice.groups} == {fresh_id, blank_id}
     assert [group.task_id for group in errors.groups] == [target_id]
     assert errors.source_attempt_id == wrong
+    assert errors.error_positions == (1,)
+    assert errors.minutes == 3
 
     await add_answer(
         db_session,
@@ -176,6 +189,8 @@ async def test_partial_matching_retry_keeps_other_wrong_positions_in_review(db_s
     assert errors.kind == "work_on_errors"
     assert errors.groups[0].task_id == group_id
     assert errors.source_attempt_id == wrong
+    assert errors.error_positions == (1,)
+    assert errors.minutes == 3
 
 
 async def test_confirmed_skill_can_get_separate_review_when_due(db_session):
@@ -198,6 +213,56 @@ async def test_confirmed_skill_can_get_separate_review_when_due(db_session):
     assert review.groups[0] not in practice.groups
     assert preview.estimated_minutes <= 15
 
+    after_break = await build(db_session, user_id, 15, NOW + timedelta(days=45))
+    assert after_break.steps[-1].kind == "review"
+    assert after_break.steps[-1].groups[0].task_id == new_grammar
+
+
+async def test_recording_duration_sets_lower_bound_for_group_and_skips_over_budget(
+    db_session,
+):
+    user_id = await add_user(db_session, "planner-duration@example.com")
+    measured, _ = await add_group(
+        db_session, "listening_5", (5,), audio=True, slots=5, duration_seconds=601
+    )
+    fallback, _ = await add_group(db_session, "listening_5", (5,), audio=True, slots=5)
+    too_long, _ = await add_group(
+        db_session, "listening_5", (5,), audio=True, slots=5, duration_seconds=960
+    )
+    await db_session.commit()
+
+    short = await build(db_session, user_id, 15)
+    assert short.steps[0].groups[0].task_id == measured
+    assert short.estimated_minutes == 11
+    longer = await build(db_session, user_id, 60)
+    assert {group.task_id: group.minutes for group in longer.steps[0].groups} == {
+        measured: 11,
+        fallback: 10,
+        too_long: 17,
+    }
+
+
+async def test_overdue_format_overtakes_frequently_practiced_weak_format(db_session):
+    user_id = await add_user(db_session, "planner-coverage@example.com")
+    for _ in range(5):
+        _, (entry,) = await add_group(db_session)
+        await add_answer(db_session, user_id, entry, "wrong", NOW - timedelta(hours=5))
+    fresh_grammar, _ = await add_group(db_session)
+    _, listening_entries = await add_group(
+        db_session, "listening_1_4", (1, 2, 3, 4), audio=True
+    )
+    await add_answer(
+        db_session, user_id, listening_entries[0], "yes", NOW - timedelta(days=20)
+    )
+    fresh_listening, _ = await add_group(
+        db_session, "listening_1_4", (1, 2, 3, 4), audio=True
+    )
+    await db_session.commit()
+
+    preview = await build(db_session, user_id, 15)
+    assert preview.steps[0].groups[0].task_id == fresh_listening
+    assert fresh_grammar in {group.task_id for group in preview.steps[0].groups}
+
 
 async def test_empty_bank_and_invalid_budget(db_session):
     user_id = await add_user(db_session, "planner-empty@example.com")
@@ -208,3 +273,211 @@ async def test_empty_bank_and_invalid_budget(db_session):
     assert preview.estimated_minutes == 0
     with pytest.raises(ValueError, match="15, 30 or 60"):
         await build(db_session, user_id, 10)
+
+
+def lesson(task_type, topic, position=1, minutes=3):
+    return {
+        "id": f"{task_type}.{topic}",
+        "task_type": task_type,
+        "position": position,
+        "title": "Правило или стратегия",
+        "estimated_minutes": minutes,
+        "content_markdown": "Короткое объяснение и новый пример.",
+    }
+
+
+def publish_catalog(tmp_path, lessons):
+    path = tmp_path / "theory_lessons.json"
+    path.write_text(json.dumps(lessons, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("budget", [15, 30, 60])
+async def test_daily_preview_includes_one_lesson_within_daily_budget(
+    db_session, tmp_path, budget
+):
+    user_id = await add_user(db_session, "planner-theory-budget@example.com")
+    task_id, _ = await add_group(db_session)
+    await db_session.commit()
+    entry = lesson("grammar_20_28", "past_simple", minutes=budget // 5)
+    catalog = publish_catalog(tmp_path, [entry, lesson("reading_12", "headings")])
+
+    preview = await DailyPlanService(db_session, theory_catalog_path=catalog).preview(
+        user_id, minutes=budget, as_of=NOW, review_after=timedelta(days=7)
+    )
+    theory, practice = preview.steps
+    assert theory.kind == "theory" and theory.minutes == budget // 5
+    assert theory.lesson.model_dump() == entry
+    assert practice.kind == "practice" and practice.groups[0].task_id == task_id
+    assert preview.estimated_minutes <= budget
+
+
+async def test_theory_rotates_across_all_formats_before_advancing_within_one(
+    db_session, tmp_path
+):
+    user_id = await add_user(db_session, "planner-theory-progress@example.com")
+    await add_group(db_session)
+    await db_session.commit()
+    first_lessons = [lesson(task_type, "first") for task_type in TASK_SPECS]
+    next_lesson = lesson("grammar_20_28", "second", position=2)
+    catalog = publish_catalog(tmp_path, [next_lesson, *reversed(first_lessons)])
+    service = DailyPlanService(db_session, theory_catalog_path=catalog)
+    completed = set()
+
+    async def preview():
+        return await service.preview(
+            user_id,
+            minutes=15,
+            as_of=NOW,
+            review_after=timedelta(days=7),
+            completed_lesson_ids=completed,
+        )
+
+    assert (await preview()).steps[0].lesson.id == "grammar_20_28.first"
+    for _ in first_lessons:
+        plan = await preview()
+        assert plan.steps[0].kind == "theory"
+        completed.add(plan.steps[0].lesson.id)
+    assert completed == {entry["id"] for entry in first_lessons}
+    assert (await preview()).steps[0].lesson.id == next_lesson["id"]
+    completed.add(next_lesson["id"])
+    assert [step.kind for step in (await preview()).steps] == ["practice"]
+
+
+async def test_first_lesson_is_deferred_if_it_exceeds_the_theory_budget(
+    db_session, tmp_path
+):
+    user_id = await add_user(db_session, "planner-theory-order@example.com")
+    await add_group(db_session)
+    await db_session.commit()
+    catalog = publish_catalog(
+        tmp_path,
+        [
+            lesson("grammar_20_28", "first", minutes=4),
+            lesson("grammar_20_28", "later", position=2, minutes=2),
+        ],
+    )
+    planner = DailyPlanService(db_session, theory_catalog_path=catalog)
+
+    short = await planner.preview(
+        user_id, minutes=15, as_of=NOW, review_after=timedelta(days=7)
+    )
+    assert [step.kind for step in short.steps] == ["practice"]
+    longer = await planner.preview(
+        user_id, minutes=30, as_of=NOW, review_after=timedelta(days=7)
+    )
+    assert longer.steps[0].lesson.id == "grammar_20_28.first"
+
+
+async def test_theory_does_not_displace_a_whole_practice_group(db_session, tmp_path):
+    user_id = await add_user(db_session, "planner-theory-audio@example.com")
+    task_id, _ = await add_group(
+        db_session, "listening_1_4", (1, 2, 3, 4), audio=True, duration_seconds=850
+    )
+    await db_session.commit()
+    catalog = publish_catalog(tmp_path, [lesson("listening_1_4", "alternatives")])
+
+    preview = await DailyPlanService(db_session, theory_catalog_path=catalog).preview(
+        user_id, minutes=15, as_of=NOW, review_after=timedelta(days=7)
+    )
+    (practice,) = preview.steps
+    assert practice.kind == "practice"
+    assert practice.groups[0].task_id == task_id and practice.minutes == 15
+
+
+@pytest.mark.parametrize(
+    "duplicate, expected",
+    [
+        ("past_simple", "Duplicate theory lesson ID"),
+        ("present_perfect", "Duplicate lesson position"),
+    ],
+)
+async def test_theory_catalog_rejects_duplicate_ids_and_positions(
+    tmp_path, duplicate, expected
+):
+    catalog = publish_catalog(
+        tmp_path,
+        [
+            lesson("grammar_20_28", "past_simple"),
+            lesson("grammar_20_28", duplicate),
+        ],
+    )
+    with pytest.raises(ValueError, match=expected):
+        load_theory_lessons(catalog)
+
+
+async def test_compares_short_plans_and_pairs_theory_with_matching_practice(
+    db_session, tmp_path
+):
+    user_id = await add_user(db_session, "planner-paired@example.com")
+    _, _ = await add_group(db_session, "reading_13_19", tuple(range(13, 20)))
+    matching, _ = await add_group(db_session, "reading_12", (12,), slots=6)
+    other, _ = await add_group(db_session, "word_formation_29_34", tuple(range(29, 35)))
+    await db_session.commit()
+    catalog = publish_catalog(tmp_path, [lesson("reading_12", "match_questions")])
+    preview = await DailyPlanService(db_session, theory_catalog_path=catalog).preview(
+        user_id,
+        minutes=15,
+        as_of=NOW,
+        review_after=timedelta(days=7),
+    )
+    theory, practice = preview.steps
+    assert theory.lesson.task_type == "reading_12"
+    assert {group.task_id for group in practice.groups} == {matching, other}
+    assert preview.estimated_minutes == 15
+
+
+async def test_familiar_groups_do_not_fill_remaining_time(db_session):
+    user_id = await add_user(db_session, "planner-no-padding@example.com")
+    earlier, (earlier_task,) = await add_group(db_session)
+    recent, (recent_task,) = await add_group(db_session)
+    fresh, _ = await add_group(db_session)
+    await add_answer(db_session, user_id, earlier_task, "yes", NOW - timedelta(days=2))
+    await add_answer(db_session, user_id, recent_task, "yes", NOW - timedelta(days=1))
+    await db_session.commit()
+
+    preview = await build(db_session, user_id, 60)
+    assert [group.task_id for group in preview.steps[0].groups] == [fresh]
+
+    answerable = await db_session.scalar(
+        select(TaskItem).where(TaskItem.task_id == fresh)
+    )
+    exam = await db_session.get(ExamTask, answerable.exam_task_id)
+    await add_answer(db_session, user_id, (exam, answerable), "yes", NOW)
+    await db_session.commit()
+    fallback = await build(db_session, user_id, 60)
+    assert [group.task_id for group in fallback.steps[0].groups] == [earlier]
+    assert fallback.steps[0].groups[0].task_id != recent
+
+
+async def test_error_followup_prefers_a_new_group_in_the_reviewed_format(db_session):
+    user_id = await add_user(db_session, "planner-followup@example.com")
+    _, grammar = await add_group(db_session, numbers=tuple(range(20, 29)))
+    _, reading = await add_group(db_session, "reading_13_19", tuple(range(13, 20)))
+    fresh_grammar, _ = await add_group(db_session, numbers=tuple(range(20, 29)))
+    fresh_reading, fresh_reading_entries = await add_group(
+        db_session, "reading_13_19", tuple(range(13, 20))
+    )
+    await add_answer(db_session, user_id, grammar[0], "yes", NOW - timedelta(days=1))
+    wrong = await add_answer(
+        db_session, user_id, reading[0], "wrong", NOW - timedelta(days=1)
+    )
+    await db_session.commit()
+    planner = DailyPlanService(db_session)
+    kwargs = {
+        "minutes": 15,
+        "review_after": timedelta(days=7),
+        "reviewed_errors": {(wrong, 1)},
+        "error_followups": {"reading_13_19": NOW - timedelta(hours=1)},
+    }
+
+    next_plan = await planner.preview(user_id, as_of=NOW, **kwargs)
+    assert [step.kind for step in next_plan.steps] == ["practice"]
+    assert next_plan.steps[0].groups[0].task_id == fresh_reading
+
+    await add_answer(db_session, user_id, fresh_reading_entries[0], "yes", NOW)
+    await db_session.commit()
+    after_answer = await planner.preview(
+        user_id, as_of=NOW + timedelta(minutes=1), **kwargs
+    )
+    assert after_answer.steps[0].groups[0].task_id == fresh_grammar

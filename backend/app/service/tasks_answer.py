@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.service.tasks import TaskService
 from backend.app.models.task import Task, TaskItem
+from backend.app.models.daily_plan import DailyPlan, DailyPlanStep, DailyPlanTask
 from backend.app.models.task_attempt import (
     AttemptMode,
     ExamTaskResult,
@@ -37,6 +38,7 @@ class TaskAnswerService:
         user_id: int,
         training_item_id: int | None = None,
         audit_item_id: int | None = None,
+        daily_plan_task_id: int | None = None,
     ):
 
         # 1. Проверяем режим выполнения
@@ -45,6 +47,9 @@ class TaskAnswerService:
             raise InvalidTaskAnswersError(
                 "Cannot use training and audit simultaneously"
             )
+
+        if daily_plan_task_id is not None and (training_item_id is not None or audit_item_id is not None):
+            raise InvalidTaskAnswersError("Cannot use a daily plan with training or audit IDs")
 
         service = TaskService(self.db)
 
@@ -78,6 +83,11 @@ class TaskAnswerService:
                 raise TrainingAlreadyCompletedError(
                     "Training is already completed"
                 )
+
+        if daily_plan_task_id is not None:
+            if not any(answer.answer.strip() for answer in answers):
+                raise InvalidTaskAnswersError("An answer is required for daily practice")
+            await self._check_daily_task(user_id, daily_plan_task_id, exam_task_id)
 
         # Аудит проверяется после сохранения попытки в той же транзакции.
         if audit_item_id is not None and not any(answer.answer.strip() for answer in answers):
@@ -183,6 +193,8 @@ class TaskAnswerService:
                         "This training task has already been answered"
                     )
 
+            elif daily_plan_task_id is not None:
+                attempt_mode = AttemptMode.daily
             else:
                 attempt_mode = AttemptMode.free_practice
 
@@ -191,6 +203,7 @@ class TaskAnswerService:
                 task_id=task_id,
                 mode=attempt_mode,
                 training_item_id=training_item_id,
+                daily_plan_task_id=daily_plan_task_id,
             )
 
             self.db.add(attempt)
@@ -242,3 +255,19 @@ class TaskAnswerService:
             "total_score": total_score,
             "answers": checked_result,
         }
+
+    async def _check_daily_task(self, user_id: int, daily_plan_task_id: int, exam_task_id: int) -> None:
+        item = await self.db.scalar(
+            select(DailyPlanTask.id)
+            .join(DailyPlanStep, DailyPlanStep.id == DailyPlanTask.step_id)
+            .join(DailyPlan, DailyPlan.id == DailyPlanStep.daily_plan_id)
+            .where(DailyPlanTask.id == daily_plan_task_id,
+                   DailyPlanTask.exam_task_id == exam_task_id,
+                   DailyPlan.user_id == user_id)
+            .with_for_update(of=DailyPlanTask)
+        )
+        if item is None:
+            raise InvalidTaskAnswersError("Daily task not found or does not match the task")
+        submitted = await self.db.scalar(select(TaskAttempt.id).where(TaskAttempt.daily_plan_task_id == item))
+        if submitted is not None:
+            raise TrainingItemAlreadyAnsweredError("This daily task has already been answered")

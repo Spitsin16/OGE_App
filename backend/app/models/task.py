@@ -1,7 +1,19 @@
-from backend.app.database import Base
-from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy import BigInteger, String, Text, ForeignKey, SmallInteger, UniqueConstraint, JSON
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    CheckConstraint,
+    ForeignKey,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.orm import Mapped, mapped_column
+
+from backend.app.database import Base
+
 
 class Task(Base):
 
@@ -16,12 +28,16 @@ class Task(Base):
 class TaskMaterial(Base):
 
     __tablename__ = "task_materials"
+    __table_args__ = (
+        CheckConstraint("duration_seconds > 0", name="ck_task_materials_positive_duration"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     task_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("tasks.id"))
     material_type: Mapped[str] = mapped_column(String(20))
     file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     text_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 class TaskItem(Base):
 

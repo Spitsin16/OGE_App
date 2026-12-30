@@ -8,8 +8,9 @@ from backend.app.models.task import Task, TaskItem, TaskMaterial, TaskOption, Ta
 from backend.app.models.task_attempt import ExamTaskResult,TaskAttempt, TaskItemAnswer, LetterEvaluation
 from backend.app.models.training import Training, TrainingItem
 from backend.app.models.audit import Audit, AuditAiCheck, AuditItem, AuditSet, AuditSetItem
+from backend.app.models.daily_plan import DailyPlan, DailyPlanStep, DailyPlanTask
 
 __all__ = ["AuthSession", "EnglishLevel", "StudentProfile", "User", "Task","TaskItem",
            "TaskMaterial", "TaskOption", "ExamTaskResult","TaskAttempt", "TaskItemAnswer",
            "Training", "TrainingItem", "LetterEvaluation", "TaskContentSource", "SpeechRecognitionJob", "OralAssessment", "InterviewQuestion",
-           "Audit", "AuditAiCheck", "AuditItem", "AuditSet", "AuditSetItem"]
+           "Audit", "AuditAiCheck", "AuditItem", "AuditSet", "AuditSetItem", "DailyPlan", "DailyPlanStep", "DailyPlanTask"]

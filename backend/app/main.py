@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 
 from backend.app.exceptions.exception_handlers import register_exception_handlers
-from backend.app.routers import auth, student_profile, tasks, tasks_answer, training, ai_check, speech_reading, oral_assessment, audit
+from backend.app.routers import auth, student_profile, tasks, tasks_answer, training, ai_check, speech_reading, oral_assessment, audit, daily_plan
 
 app = FastAPI(title="OGE")
 
@@ -22,3 +22,4 @@ app.include_router(ai_check.router)
 app.include_router(speech_reading.router)
 app.include_router(oral_assessment.router)
 app.include_router(audit.router)
+app.include_router(daily_plan.router)
