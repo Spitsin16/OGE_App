@@ -27,8 +27,8 @@ from backend.app.schemas.theory import (
 )
 from backend.app.scoring.calculator import SkillScore, calculate_profile
 from backend.app.scoring.closed_adapter import CLOSED_TASK_TYPES
-from backend.app.scoring.closed_repository import load_closed_evidence
-from backend.app.scoring.config import DEFAULT_CONFIG, TASK_SPECS
+from backend.app.scoring.closed_repository import load_closed_history
+from backend.app.scoring.config import TASK_SPECS
 from backend.app.scoring.content_identity import content_identity
 from backend.app.scoring.evidence import Assistance, AttemptEvidence, utc
 from backend.app.scoring.priority import DiagnosticSignal
@@ -50,10 +50,17 @@ ERROR_REVIEW_MAX_POSITIONS = 2
 COVERAGE_INTERVAL = timedelta(days=7)
 
 SHARED_MINUTES = {"listening_6_11": 2, "reading_13_19": 3}
+# Tie-break after coverage, fresh content and follow-ups. Equal ranks let
+# recency and exam weight decide within each group of diagnostic actions.
 SIGNAL_ORDER = {
+    DiagnosticSignal.RECOVER_SKILL: 0,
     DiagnosticSignal.IMPROVE_SKILL: 0,
+    DiagnosticSignal.VALIDATE_SKILL: 1,
+    DiagnosticSignal.VERIFY_PROGRESS: 1,
+    DiagnosticSignal.REFRESH_EVIDENCE: 1,
     DiagnosticSignal.COLLECT_EVIDENCE: 1,
-    DiagnosticSignal.MAINTAIN: 2,
+    DiagnosticSignal.CONSOLIDATE_SKILL: 2,
+    DiagnosticSignal.MAINTAIN: 3,
 }
 
 
@@ -118,16 +125,17 @@ class DailyPlanService:
             raise ValueError("Planning intervals must be positive")
 
         as_of = utc(as_of)
-        evidence = await load_closed_evidence(self.db, user_id, as_of=as_of)
+        history = await load_closed_history(self.db, user_id, as_of=as_of)
         groups = await self._load_catalog()
         return _build_plan(
             user_id,
             minutes,
             as_of,
             review_after,
-            evidence,
+            history.evidence,
             groups,
             coverage_after,
+            audit_completed_at=history.audit_completed_at,
             lessons=load_theory_lessons(self.theory_catalog_path),
             completed_lesson_ids=completed_lesson_ids,
             reviewed_errors=reviewed_errors,
@@ -218,23 +226,17 @@ class DailyPlanService:
         return groups
 
 
-def _due_review_types(user_id, as_of, review_after, profile, graded_by_type):
+def _due_review_types(as_of, review_after, profile, last_practiced):
     due = set()
-    for task_type, results in graded_by_type.items():
-        last_practiced = results[-1].received_at
-        if as_of - last_practiced < review_after:
+    for task_type, last_seen in last_practiced.items():
+        if as_of - last_seen < review_after:
             continue
         skill = profile[task_type]
-        if skill.signal is not DiagnosticSignal.MAINTAIN:
-            if (
-                len({result.group_key for result in results})
-                < DEFAULT_CONFIG.min_groups
-            ):
-                continue
-            skill = calculate_profile(user_id, results, as_of=last_practiced).by_skill[
-                task_type
-            ]
-        if skill.signal is DiagnosticSignal.MAINTAIN:
+        # A stale assessment warrants a review only if mastery was confirmed.
+        if skill.signal is DiagnosticSignal.MAINTAIN or (
+            skill.signal is DiagnosticSignal.REFRESH_EVIDENCE
+            and skill.assessment_signal is DiagnosticSignal.MAINTAIN
+        ):
             due.add(task_type)
     return due
 
@@ -280,12 +282,15 @@ def _build_plan(
     groups: list[TaskGroup],
     coverage_after: timedelta = COVERAGE_INTERVAL,
     *,
+    audit_completed_at: datetime | None = None,
     lessons: tuple[TheoryLesson, ...] = (),
     completed_lesson_ids: AbstractSet[str] = frozenset(),
     reviewed_errors: AbstractSet[tuple[int, int]] = frozenset(),
     error_followups: Mapping[str, datetime] | None = None,
 ) -> DailyPlanPreview:
-    profile = calculate_profile(user_id, evidence, as_of=as_of).by_skill
+    profile = calculate_profile(
+        user_id, evidence, as_of=as_of, audit_completed_at=audit_completed_at
+    ).by_skill
     graded = sorted(
         (
             result
@@ -294,11 +299,11 @@ def _build_plan(
         ),
         key=lambda result: (result.received_at, result.attempt_id),
     )
-    graded_by_type = defaultdict(list)
+    last_practiced = {}
     first_by_content = {}
     latest_by_position = {}
     for result in graded:
-        graded_by_type[result.task_type].append(result)
+        last_practiced[result.task_type] = result.received_at
         first_by_content.setdefault(result.group_key, result)
         for position in result.positions:
             key = (result.group_key, result.exam_number, position.position)
@@ -316,10 +321,6 @@ def _build_plan(
 
     seen_content = {result.group_key: result.received_at for result in graded}
     oldest = datetime.min.replace(tzinfo=UTC)
-    last_practiced = {
-        task_type: results[-1].received_at
-        for task_type, results in graded_by_type.items()
-    }
 
     def practice_order(group: TaskGroup):
         skill = profile[group.task_type]
@@ -369,7 +370,7 @@ def _build_plan(
         dict.fromkeys([*best_by_type.values(), *shortest_by_type.values()])
     )
 
-    due = _due_review_types(user_id, as_of, review_after, profile, graded_by_type)
+    due = _due_review_types(as_of, review_after, profile, last_practiced)
 
     wrong_by_attempt = defaultdict(list)
     for result, position in latest_by_position.values():

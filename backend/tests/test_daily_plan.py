@@ -14,8 +14,10 @@ from backend.app.models.task_attempt import (
 from backend.app.models.training import Training
 from backend.app.models.user import User
 from backend.app.schemas.theory import load_theory_lessons
+from backend.app.scoring.closed_repository import calculate_closed_profile
 from backend.app.scoring.config import TASK_SPECS
-from backend.app.service.daily_plan import DailyPlanService
+from backend.app.scoring.priority import DiagnosticSignal
+from backend.app.service.daily_plan import SIGNAL_ORDER, DailyPlanService
 from backend.app.utils.max_score import get_max_score
 
 pytestmark = pytest.mark.anyio
@@ -216,6 +218,75 @@ async def test_confirmed_skill_can_get_separate_review_when_due(db_session):
     after_break = await build(db_session, user_id, 15, NOW + timedelta(days=45))
     assert after_break.steps[-1].kind == "review"
     assert after_break.steps[-1].groups[0].task_id == new_grammar
+
+
+async def test_planner_covers_every_scoring_signal():
+    assert set(SIGNAL_ORDER) == set(DiagnosticSignal)
+
+
+@pytest.mark.parametrize(
+    "previous,recent,expected",
+    [
+        ((), (0,), "collect_evidence"),
+        ((), (0,) * 3, "improve_skill"),
+        ((), (0, 1, 1, 1, 1, 1) * 4, "consolidate_skill"),
+        ((0,) * 24, (), "refresh_evidence"),
+        ((1,) * 24, (0,), "validate_skill"),
+        ((1,) * 24, (0,) * 6, "recover_skill"),
+        ((0,) * 24, (1,) * 6, "verify_progress"),
+        ((), (1,) * 24, "maintain"),
+    ],
+)
+async def test_daily_practice_and_lesson_accept_real_signals(
+    db_session, tmp_path, previous, recent, expected
+):
+    user_id = await add_user(db_session, "signal@example.com")
+    for age, results in ((22, previous), (0, recent)):
+        for i, correct in enumerate(results):
+            _, (entry,) = await add_group(db_session)
+            await add_answer(
+                db_session,
+                user_id,
+                entry,
+                "yes" if correct else "wrong",
+                NOW - timedelta(days=age + i // 3),
+            )
+    fresh, entries = await add_group(db_session, numbers=tuple(range(20, 29)))
+    await db_session.commit()
+
+    profile = await calculate_closed_profile(db_session, user_id, as_of=NOW)
+    assert profile.by_skill["grammar_20_28"].signal == expected
+    catalog = publish_catalog(tmp_path, [lesson("grammar_20_28", "forms")])
+    planner = DailyPlanService(db_session, theory_catalog_path=catalog)
+    plan = await planner.preview(
+        user_id, minutes=15, as_of=NOW, review_after=timedelta(days=7)
+    )
+    assert plan.estimated_minutes <= 15
+    theory, practice = plan.steps[:2]
+    assert theory.kind == "theory" and theory.lesson.id == "grammar_20_28.forms"
+    assert practice.kind == "practice"
+    (group,) = practice.groups
+    assert group.task_id == fresh
+    assert group.exam_task_ids == tuple(exam.id for exam, _ in entries)
+
+
+async def test_stale_errors_do_not_become_mastery_review(db_session):
+    user_id = await add_user(db_session, "stale-errors@example.com")
+    for i in range(6):
+        _, (entry,) = await add_group(db_session)
+        await add_answer(
+            db_session, user_id, entry, "wrong", NOW - timedelta(days=30 + i)
+        )
+    await add_group(db_session)
+    await add_group(db_session, "reading_13_19", (13, 14))
+    await db_session.commit()
+
+    profile = await calculate_closed_profile(db_session, user_id, as_of=NOW)
+    skill = profile.by_skill["grammar_20_28"]
+    assert skill.signal == DiagnosticSignal.REFRESH_EVIDENCE
+    assert skill.assessment_signal == DiagnosticSignal.IMPROVE_SKILL
+    plan = await build(db_session, user_id, 15)
+    assert "review" not in {step.kind for step in plan.steps}
 
 
 async def test_recording_duration_sets_lower_bound_for_group_and_skips_over_budget(

@@ -17,7 +17,7 @@ from backend.app.models.task_attempt import (
 
 from .ai_adapter import letter_evidence, oral_evidence
 from .calculator import KnowledgeProfile, calculate_profile
-from .closed_repository import load_closed_evidence, load_completed_audit
+from .closed_repository import load_closed_history
 from .config import DEFAULT_CONFIG, ScoringConfig
 from .evidence import utc
 
@@ -31,10 +31,9 @@ async def calculate_knowledge_profile(
 ) -> KnowledgeProfile:
     """Calculate on demand without mutating results or requiring a saved profile."""
     as_of = utc(as_of)
-    evidence = list(await load_closed_evidence(db, user_id, as_of=as_of))
-    completed_at, audit_ids = await load_completed_audit(db, user_id, as_of=as_of)
-    if completed_at is not None:
-        evidence = [replace(ev, audit_observation=ev.attempt_id in audit_ids) for ev in evidence]
+    history = await load_closed_history(db, user_id, as_of=as_of)
+    evidence = list(history.evidence)
+    completed_at, audit_ids = history.audit_completed_at, history.audit_attempt_ids
     letter_rows = await db.execute(
         select(
             LetterEvaluation,
