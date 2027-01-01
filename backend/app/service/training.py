@@ -14,7 +14,7 @@ from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt
 from backend.app.models.training import Training, TrainingItem, TrainingSelectionMode
 from backend.app.service.access import AccessService
 from backend.app.service.tasks import bank_task_requires_ai
-from backend.app.service.training_ai import cancel_training_assessments
+from backend.app.service.training_ai import require_assessments_finished
 from backend.app.utils.max_score import get_max_score
 from backend.app.utils.task_type import auto_check_task_types
 
@@ -216,7 +216,12 @@ class TrainingService:
         }
     
     async def finish_training(self, training_id: int, user_id: int):
-        training = await self.db.scalar(select(Training).where(Training.id == training_id,Training.user_id == user_id,).with_for_update())
+        training = await self.db.scalar(
+            select(Training)
+            .where(Training.id == training_id, Training.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
 
         if training is None:
             raise TrainingNotFoundError("Training not found")
@@ -226,10 +231,9 @@ class TrainingService:
                 "Training is already completed"
             )
 
-        training.completed_at = datetime.now(UTC)
-
         try:
-            await cancel_training_assessments(self.db, training.id)
+            await require_assessments_finished(self.db, training.id)
+            training.completed_at = datetime.now(UTC)
             await self.db.commit()
         except Exception:
             await self.db.rollback()

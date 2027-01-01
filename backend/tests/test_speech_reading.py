@@ -265,10 +265,10 @@ async def test_reading_rejects_other_users_training(client, db_session, monkeypa
     assert await db_session.scalar(select(func.count(SpeechRecognitionJob.id))) == 0
 
 
-async def test_training_finished_while_audio_is_sent(client, db_session, monkeypatch):
+async def test_training_waits_while_audio_is_sent(client, db_session, monkeypatch):
     import asyncio
 
-    from backend.app.exceptions.exception_classes import TrainingAlreadyCompletedError
+    from backend.app.exceptions.exception_classes import TrainingCheckPendingError
     from backend.app.service.speech_reading import SpeechReadingService
     from backend.app.service.training import TrainingService
     from backend.tests.conftest import TestSessionLocal
@@ -297,14 +297,18 @@ async def test_training_finished_while_audio_is_sent(client, db_session, monkeyp
                 training["items"][0]["id"],
             )
         )
-        await asyncio.wait_for(started.wait(), 5)
-        await TrainingService(second).finish_training(
-            training["id"], user["user"]["id"]
-        )
-        release.set()
-        with pytest.raises(TrainingAlreadyCompletedError):
-            await work
-    assert await db_session.scalar(select(func.count(SpeechRecognitionJob.id))) == 0
+        service = TrainingService(second)
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            with pytest.raises(TrainingCheckPendingError):
+                await asyncio.wait_for(
+                    service.finish_training(training["id"], user["user"]["id"]), 5
+                )
+        finally:
+            release.set()
+            result = await asyncio.wait_for(work, 5)
+        assert result.status == "pending"
+    assert await db_session.scalar(select(func.count(SpeechRecognitionJob.id))) == 1
 
 
 async def test_reading_is_saved_and_counted_in_training(

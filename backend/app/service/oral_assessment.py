@@ -2,7 +2,7 @@ import asyncio
 import re
 from asyncio import CancelledError
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import httpx
 from sqlalchemy import select, update
@@ -34,6 +34,7 @@ from backend.app.service.speech_reading import SpeechReadingService
 from backend.app.service.tasks import TaskService
 from backend.app.service.training_ai import (
     CANCELLED_MESSAGE,
+    ORAL_CLAIM_TIMEOUT,
     cancel_assessment,
     lock_training_for_item,
 )
@@ -64,7 +65,7 @@ class OralAssessmentService:
         now = datetime.now(UTC)
         busy = (
             job.processing_started_at
-            and job.processing_started_at > now - timedelta(minutes=10)
+            and job.processing_started_at > now - ORAL_CLAIM_TIMEOUT
         )
         if job.status != expected_status or busy:
             await self.db.commit()

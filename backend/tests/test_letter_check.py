@@ -164,10 +164,10 @@ async def test_overlong_letter_sends_only_first_120_words(client, db_session, mo
     assert answer.answer == letter
 
 
-async def test_training_finished_during_ai_request_is_not_saved(client, db_session, monkeypatch):
+async def test_training_waits_for_the_letter_result(client, db_session, monkeypatch):
     import asyncio
 
-    from backend.app.exceptions.exception_classes import TrainingAlreadyCompletedError
+    from backend.app.exceptions.exception_classes import TrainingCheckPendingError
     from backend.app.service.ai_check import AiService
     from backend.app.service.training import TrainingService
     from backend.tests.conftest import TestSessionLocal
@@ -189,9 +189,16 @@ async def test_training_finished_during_ai_request_is_not_saved(client, db_sessi
         answering = asyncio.create_task(AiService(answer_db).check_letter(
             user_id, task_id, exam_id, " ".join(["word"] * 95), training["items"][0]["id"]
         ))
-        await asyncio.wait_for(entered.wait(), 5)
-        await TrainingService(finish_db).finish_training(training["id"], user_id)
-        finish_ai.set()
-        with pytest.raises(TrainingAlreadyCompletedError):
-            await answering
-    assert await db_session.scalar(select(func.count(TaskAttempt.id))) == 0
+        service = TrainingService(finish_db)
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            with pytest.raises(TrainingCheckPendingError):
+                await asyncio.wait_for(service.finish_training(training["id"], user_id), 5)
+        finally:
+            finish_ai.set()
+            result = await asyncio.wait_for(answering, 5)
+        assert result.total_score == 10
+        await service.finish_training(training["id"], user_id)
+        summary = await service.get_training_result(training["id"], user_id)
+        assert summary["total_score"] == 10 and summary["completed_tasks"] == 1
+    assert await db_session.scalar(select(func.count(TaskAttempt.id))) == 1
