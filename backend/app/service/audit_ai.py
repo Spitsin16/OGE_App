@@ -7,6 +7,7 @@ from backend.app.exceptions.exception_classes import AuditAiCheckLimitError
 from backend.app.models.audit import Audit, AuditAiCheck, AuditItem
 from backend.app.models.oral_assessment import OralAssessment
 from backend.app.models.speech_recognition import SpeechRecognitionJob
+from backend.app.service.audit_lifecycle import advance_audit, count_completed_positions
 
 
 async def reserve_audit_ai_check(
@@ -19,6 +20,14 @@ async def reserve_audit_ai_check(
         await db.rollback()
         return None
 
+    now = datetime.now(UTC)
+    if now >= audit.ends_at:
+        completed = await count_completed_positions(db, audit.id)
+        advance_audit(audit, completed, now=now)
+        if audit.status == "completed":
+            await db.commit()
+            return None
+
     existing = await db.scalar(
         select(AuditAiCheck).where(
             AuditAiCheck.audit_id == audit.id,
@@ -27,7 +36,7 @@ async def reserve_audit_ai_check(
         ).with_for_update()
     )
     if existing is not None and existing.status == "pending":
-        expired = existing.created_at <= datetime.now(UTC) - timedelta(minutes=15)
+        expired = existing.created_at <= now - timedelta(minutes=15)
         if expired:
             # A saved job can still be polled or retried with its original slot.
             oral_job = await db.scalar(select(OralAssessment.id).where(
@@ -41,18 +50,8 @@ async def reserve_audit_ai_check(
                 await db.flush()
                 existing = None
         if existing is not None:
-            await db.rollback()
+            await db.commit()
             raise AuditAiCheckLimitError("Audit AI check is already in progress")
-
-    if datetime.now(UTC) >= audit.ends_at:
-        answered = await db.scalar(
-            select(AuditItem.id)
-            .where(AuditItem.audit_id == audit.id, AuditItem.attempt_id.is_not(None))
-            .limit(1)
-        )
-        if answered is not None:
-            await db.rollback()
-            return None
 
     previously_checked = await db.scalar(
         select(AuditItem.id)
@@ -65,7 +64,7 @@ async def reserve_audit_ai_check(
         .limit(1)
     )
     if existing is not None or previously_checked is not None:
-        await db.rollback()
+        await db.commit()
         raise AuditAiCheckLimitError("Audit AI check has already been used")
 
     check = AuditAiCheck(

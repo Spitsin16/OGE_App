@@ -2,8 +2,9 @@ import json
 from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select
-from backend.app.models.audit import Audit, AuditItem
-from backend.tests.test_training import headers, register
+from backend.app.models.audit import Audit, AuditAiCheck, AuditItem
+from backend.app.models.task_attempt import TaskAttempt
+from backend.tests.test_training import create_training, headers, register
 from backend.tests.test_letter_check import make_letter
 from backend.tests.test_speech_reading import make_reading, wav_bytes
 from backend.tests.test_oral_assessment import make_task
@@ -55,6 +56,48 @@ async def test_letter_counts_towards_audit(client, db_session, monkeypatch):
     assert resp.status_code == 200, resp.text
     await db_session.refresh(item)
     assert item.attempt_id == resp.json()["attempt_id"]
+
+
+@pytest.mark.parametrize("in_training", [False, True])
+async def test_blank_letter_does_not_consume_audit_check(client, db_session, monkeypatch, in_training):
+    user = await register(client, "audit-blank-letter@example.com")
+    task, exam, _ = await make_letter(db_session)
+    item = await audit_for(db_session, user, exam.id, "written", 35)
+    payload = {"task_id": task.id, "exam_task_id": exam.id}
+    if in_training:
+        training = await create_training(client, user, [exam.id])
+        assert training.status_code == 200, training.text
+        payload["training_item_id"] = training.json()["items"][0]["id"]
+
+    calls = 0
+
+    async def check(*args):
+        nonlocal calls
+        calls += 1
+        return json.dumps({"k1": 3, "k2": 2, "k3": 2, "k4": 2, "feedback": []})
+
+    monkeypatch.setattr("backend.app.service.ai_check.ask_yandex", check)
+    for empty_text in ("", " \t\n ", "...?!"):
+        response = await client.post(
+            "/ai/letters/check", headers=headers(user), json={**payload, "letter_text": empty_text}
+        )
+        assert response.status_code == 400, response.text
+
+    await db_session.refresh(item)
+    assert item.attempt_id is None
+    assert await db_session.scalar(select(AuditAiCheck.id)) is None
+    assert await db_session.scalar(select(TaskAttempt.id)) is None
+    assert calls == 0
+
+    response = await client.post(
+        "/ai/letters/check",
+        headers=headers(user),
+        json={**payload, "letter_text": " ".join(["word"] * 95)},
+    )
+    assert response.status_code == 200, response.text
+    await db_session.refresh(item)
+    assert item.attempt_id == response.json()["attempt_id"]
+    assert calls == 1
 
 
 async def test_reading_counts_towards_audit(client, db_session, monkeypatch):
