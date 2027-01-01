@@ -1,5 +1,8 @@
+from datetime import date
+
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.models.student_profile import EnglishLevel, StudentProfile
@@ -63,6 +66,8 @@ async def test_create_profile_persists_student_data(
     assert body["last_name"] == "Spitsin"
     assert body["school_grade"] == 9
     assert body["self_assessed_english_level"] == "basic"
+    assert body["target_grade"] is None
+    assert body["exam_date"] is None
     assert body["created_at"]
     assert body["updated_at"]
 
@@ -70,6 +75,94 @@ async def test_create_profile_persists_student_data(
     assert profile is not None
     assert profile.first_name == "Kirill"
     assert profile.self_assessed_english_level is EnglishLevel.BASIC
+
+
+async def test_planning_preferences_are_saved_updated_and_cleared_independently(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    registration = await register_user(client)
+    token = registration["access_token"]
+    auth = authorization_headers(token)
+    created = await create_profile(
+        client, token, target_grade=5, exam_date="2028-02-29"
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["target_grade"] == 5
+    assert created.json()["exam_date"] == "2028-02-29"
+    profile = await db_session.get(StudentProfile, registration["user"]["id"])
+    assert profile.target_grade == 5 and profile.exam_date == date(2028, 2, 29)
+
+    updated = await client.patch(
+        "/student_profile/me",
+        headers=auth,
+        json={"target_grade": 3, "school_grade": None},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["school_grade"] == 9
+    assert updated.json()["target_grade"] == 3
+    assert updated.json()["exam_date"] == "2028-02-29"
+
+    changed = await client.patch(
+        "/student_profile/me",
+        headers=auth,
+        json={"target_grade": None, "exam_date": "2020-06-01"},
+    )
+    assert changed.status_code == 200
+    assert changed.json()["target_grade"] is None
+    assert changed.json()["exam_date"] == "2020-06-01"
+
+    cleared = await client.patch(
+        "/student_profile/me", headers=auth, json={"exam_date": None}
+    )
+    assert cleared.status_code == 200
+    saved = await client.get("/student_profile/me", headers=auth)
+    assert saved.status_code == 200
+    assert saved.json()["target_grade"] is None and saved.json()["exam_date"] is None
+    await db_session.refresh(profile)
+    assert profile.target_grade is None and profile.exam_date is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"target_grade": 2},
+        {"target_grade": 6},
+        {"target_grade": "4"},
+        {"target_grade": 4.0},
+        {"target_grade": True},
+        {"exam_date": "2027-02-29"},
+        {"exam_date": "20270601"},
+        {"exam_date": "2027-06-01T00:00:00Z"},
+        {"exam_date": 0},
+    ],
+)
+async def test_planning_preferences_reject_invalid_values_on_create_and_patch(
+    client: AsyncClient, payload: dict
+) -> None:
+    registration = await register_user(client)
+    token = registration["access_token"]
+    auth = authorization_headers(token)
+    invalid = await create_profile(client, token, **payload)
+    assert invalid.status_code == 422
+    created = await create_profile(client, token, target_grade=4, exam_date=None)
+    assert created.status_code == 201
+    invalid = await client.patch("/student_profile/me", headers=auth, json=payload)
+    assert invalid.status_code == 422
+    saved = await client.get("/student_profile/me", headers=auth)
+    assert saved.json() == created.json()
+
+
+@pytest.mark.parametrize("grade", [2, 6])
+async def test_database_enforces_target_grade_range(
+    client: AsyncClient, db_session: AsyncSession, grade: int
+) -> None:
+    registration = await register_user(client)
+    await create_profile(client, registration["access_token"])
+    profile = await db_session.get(StudentProfile, registration["user"]["id"])
+    profile.target_grade = grade
+    with pytest.raises(IntegrityError, match="ck_student_profiles_target_grade"):
+        await db_session.flush()
+    await db_session.rollback()
 
 
 async def test_create_profile_rejects_duplicate(client: AsyncClient) -> None:
