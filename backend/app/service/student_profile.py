@@ -29,6 +29,8 @@ class StudentProfileService:
             last_name=data.last_name,
             school_grade=data.school_grade,
             self_assessed_english_level=data.self_assessed_english_level,
+            target_grade=data.target_grade,
+            exam_date=data.exam_date,
         )
 
         self.db.add(profile)
@@ -56,7 +58,12 @@ class StudentProfileService:
 
         existing_profile = await self.get_profile(user_id)
 
-        update_data = data.model_dump(exclude_unset=True, exclude_none=True)
+        # Only the optional planning fields can be cleared with explicit null.
+        update_data = {
+            field: value
+            for field, value in data.model_dump(exclude_unset=True).items()
+            if value is not None or field in ("target_grade", "exam_date")
+        }
 
         if not update_data:
             return existing_profile

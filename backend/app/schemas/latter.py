@@ -1,5 +1,7 @@
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.app.schemas.task import ActiveSeconds
+
 
 class LetterCheckResult(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -16,6 +18,7 @@ class SubmitLetterRequest(BaseModel):
     exam_task_id: int = Field(gt=0)
     letter_text: str = Field(max_length=20000)
     training_item_id: int | None = Field(default=None, gt=0)
+    active_seconds: ActiveSeconds | None = None
 
 
 class LetterSummary(BaseModel):

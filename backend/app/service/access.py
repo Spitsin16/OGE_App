@@ -7,14 +7,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.exceptions.exception_classes import (
     AccessDeniedError,
     AiCheckLimitError,
+    InvalidTaskAnswersError,
+    TrainingAlreadyCompletedError,
+    TrainingItemAlreadyAnsweredError,
 )
 from backend.app.models.ai_check import AiCheckReservation
 from backend.app.models.audit import Audit
 from backend.app.models.subscription import Subscription
+from backend.app.models.task_attempt import TaskAttempt
+from backend.app.models.training import TrainingSelectionMode
 from backend.app.models.user import User
 from backend.app.schemas.access import AccessMode, AccessResponse, FeatureAccess
 from backend.app.service.ai_quota import FORMATS, get_quotas
 from backend.app.service.audit_lifecycle import advance_audit, count_completed_positions
+from backend.app.service.training_ai import lock_training_for_item
 
 
 @dataclass(frozen=True)
@@ -92,6 +98,16 @@ class AccessService:
                 await self.db.commit()
             raise AccessDeniedError("Daily plan requires Premium")
 
+    async def require_adaptive_training(
+        self, user_id: int, *, lock: bool = False
+    ) -> AccessPeriod:
+        access = await self.resolve(user_id, lock=lock)
+        if not access.features.adaptive_training:
+            if lock:
+                await self.db.commit()
+            raise AccessDeniedError("Adaptive training requires Premium")
+        return access
+
     async def get_access(self, user_id: int) -> AccessResponse:
         access = await self.resolve(user_id, lock=True)
         quotas = await get_quotas(
@@ -118,7 +134,32 @@ class AccessService:
     ) -> int:
         name = FORMATS[exam_part, exam_number]
         try:
+            training = None
+            if training_item_id is not None:
+                # The initial request validation can race with finish_training.
+                training = await lock_training_for_item(
+                    self.db, user_id, training_item_id
+                )
+                if training is None:
+                    raise InvalidTaskAnswersError("Training item not found")
+                if training.completed_at is not None:
+                    raise TrainingAlreadyCompletedError("Training is already completed")
+                attempted = await self.db.scalar(
+                    select(TaskAttempt.id).where(
+                        TaskAttempt.training_item_id == training_item_id
+                    )
+                )
+                if attempted is not None:
+                    raise TrainingItemAlreadyAnsweredError(
+                        "Training item already answered"
+                    )
             access = await self.resolve(user_id, lock=True)
+            if (
+                training is not None
+                and training.selection_mode == TrainingSelectionMode.automatic
+                and not access.features.adaptive_training
+            ):
+                raise AccessDeniedError("Adaptive training requires Premium")
             if not access.features.ai_tasks:
                 raise AccessDeniedError("AI tasks require an active audit or Premium")
             quotas = await get_quotas(

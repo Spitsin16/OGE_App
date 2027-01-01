@@ -12,13 +12,13 @@ from backend.app.exceptions.exception_classes import (
 from backend.app.models.daily_plan import DailyPlan, DailyPlanStep, DailyPlanTask
 from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt, TaskItemAnswer
+from backend.app.planning import study_date
 from backend.app.schemas.daily_plan import (
     DailyErrorResponse,
     DailyPlanResponse,
     DailyStepResponse,
     DailyTaskResponse,
 )
-from backend.app.scoring.config import DEFAULT_CONFIG
 from backend.app.service.access import AccessService
 from backend.app.service.daily_plan import DailyPlanPreview, DailyPlanService
 
@@ -28,10 +28,6 @@ MANUAL_STEPS = frozenset({"theory", "work_on_errors"})
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
-
-
-def study_date(now: datetime) -> date:
-    return (now + timedelta(hours=DEFAULT_CONFIG.study_day_utc_offset_hours)).date()
 
 
 class DailyScheduleService:

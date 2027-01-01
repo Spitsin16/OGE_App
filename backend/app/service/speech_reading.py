@@ -29,6 +29,7 @@ from backend.app.service.training_ai import (
     CANCELLED_MESSAGE,
     cancel_assessment,
     lock_training_for_item,
+    training_check_expired,
 )
 from backend.app.utils import speechkit
 from backend.app.utils.reading_analysis import (
@@ -108,6 +109,7 @@ class SpeechReadingService:
         exam_task_id: int,
         audio: bytes,
         training_item_id: int | None = None,
+        active_seconds: int | None = None,
     ) -> ReadingAnalysisResponse:
         validate_reading_audio(audio)
         exam = await TaskService(self.db).get_exam_task_in_group(task_id, exam_task_id)
@@ -154,6 +156,7 @@ class SpeechReadingService:
                 task_id=task_id,
                 exam_task_id=exam_task_id,
                 training_item_id=training_item_id,
+                active_seconds=active_seconds,
                 ai_check_id=reservation_id,
                 operation_id=operation_id,
                 reference_text=reference,
@@ -189,14 +192,19 @@ class SpeechReadingService:
             return self._response(job)
         operation_id, reference = job.operation_id, job.reference_text
         training_item_id = job.training_item_id
+        expired = training_check_expired(job, datetime.now(UTC))
         # Status polling can take time; don't retain an open database transaction.
         await self.db.rollback()
         try:
             status, transcript = await speechkit.poll_recognition(operation_id)
+            if expired and status == "pending":
+                status, transcript = "failed", None
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
-            raise AICheckUnavailableError(
-                "Speech recognition is temporarily unavailable"
-            ) from error
+            if not expired:
+                raise AICheckUnavailableError(
+                    "Speech recognition is temporarily unavailable"
+                ) from error
+            status, transcript = "failed", None
         training = None
         if training_item_id is not None:
             training = await lock_training_for_item(self.db, user_id, training_item_id)
@@ -228,6 +236,7 @@ class SpeechReadingService:
                     user_id=user_id,
                     task_id=job.task_id,
                     training_item_id=job.training_item_id,
+                    active_seconds=job.active_seconds,
                     mode=AttemptMode.training
                     if job.training_item_id is not None
                     else AttemptMode.free_practice,

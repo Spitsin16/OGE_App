@@ -20,7 +20,7 @@ MONTHLY_LIMIT = 15
 RESERVATION_TIMEOUT = timedelta(minutes=15)
 
 
-async def _discard_abandoned(db: AsyncSession, scope, now: datetime) -> None:
+async def discard_abandoned_reservations(db: AsyncSession, scope, now: datetime) -> None:
     # Lock before checking links. A job may just have been persisted by a
     # concurrent submission that held the reservation while saving the job.
     candidates = (
@@ -83,7 +83,7 @@ async def get_quotas(
         cleanup_scope = or_(
             scope, AiCheckReservation.training_item_id == training_item_id
         )
-    await _discard_abandoned(db, cleanup_scope, now)
+    await discard_abandoned_reservations(db, cleanup_scope, now)
     quotas = {name: CheckQuota(limit=limit) for name in FORMATS.values()}
     rows = await db.execute(
         select(

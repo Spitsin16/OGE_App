@@ -1,9 +1,10 @@
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    Date,
     DateTime,
     Enum,
     ForeignKey,
@@ -32,6 +33,10 @@ class StudentProfile(Base):
             "school_grade BETWEEN 1 AND 11",
             name="ck_student_profiles_school_grade",
         ),
+        CheckConstraint(
+            "target_grade BETWEEN 3 AND 5",
+            name="ck_student_profiles_target_grade",
+        ),
     )
 
     user_id: Mapped[int] = mapped_column(
@@ -47,6 +52,9 @@ class StudentProfile(Base):
         Enum(EnglishLevel, name="english_level_enum"),
         nullable=False,
     )
+
+    target_grade: Mapped[int | None] = mapped_column(SmallInteger)
+    exam_date: Mapped[date | None] = mapped_column(Date)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -1,7 +1,21 @@
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import BigInteger, DateTime, Enum, ForeignKey, func, SmallInteger, UniqueConstraint, Text, Boolean, JSON, String
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.database import Base
@@ -19,12 +33,13 @@ class TaskAttempt(Base):
     __tablename__ = "task_attempts"
 
     __table_args__ = (
-    UniqueConstraint(
-        "training_item_id",
-        name="uq_task_attempts_training_item_id",
-    ),
-    UniqueConstraint("daily_plan_task_id", name="uq_task_attempts_daily_plan_task"),
-)
+        UniqueConstraint("training_item_id", name="uq_task_attempts_training_item_id"),
+        UniqueConstraint("daily_plan_task_id", name="uq_task_attempts_daily_plan_task"),
+        CheckConstraint(
+            "active_seconds IS NULL OR active_seconds BETWEEN 1 AND 10800",
+            name="ck_task_attempts_active_seconds",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(
         BigInteger,
@@ -63,6 +78,8 @@ class TaskAttempt(Base):
         BigInteger,
         ForeignKey("daily_plan_tasks.id", ondelete="SET NULL", use_alter=True, name="fk_task_attempts_daily_plan_task"),
     )
+
+    active_seconds: Mapped[int | None] = mapped_column(Integer)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

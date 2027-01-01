@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -5,6 +7,7 @@ from backend.app.database import get_db
 from backend.app.dependencies import get_current_user
 from backend.app.models.user import User
 from backend.app.schemas.oral_assessment import OralAssessmentResponse
+from backend.app.schemas.task import FormActiveSeconds
 from backend.app.service.oral_assessment import OralAssessmentService
 from backend.app.utils.reading_analysis import MAX_AUDIO_BYTES
 
@@ -22,6 +25,7 @@ async def start_oral_assessment(
     answer_5: UploadFile | None = File(default=None),  # noqa: B008
     answer_6: UploadFile | None = File(default=None),  # noqa: B008
     training_item_id: int | None = Form(default=None, gt=0),
+    active_seconds: Annotated[FormActiveSeconds | None, Form()] = None,
     db: AsyncSession = Depends(get_db),  # noqa: B008
     current_user: User = Depends(get_current_user),  # noqa: B008
 ):
@@ -35,7 +39,12 @@ async def start_oral_assessment(
             finally:
                 await audio.close()
     return await OralAssessmentService(db).start(
-        current_user.id, task_id, exam_task_id, answers, training_item_id
+        current_user.id,
+        task_id,
+        exam_task_id,
+        answers,
+        training_item_id,
+        active_seconds=active_seconds,
     )
 
 

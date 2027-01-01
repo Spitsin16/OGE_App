@@ -88,6 +88,7 @@ class AiService:
     async def check_letter(
         self, user_id: int, task_id: int, exam_task_id: int,
         letter_text: str, training_item_id: int | None = None,
+        active_seconds: int | None = None,
     ) -> LetterResponse:
         submitted_at = datetime.now(UTC)
         prepared = prepare_letter(letter_text)
@@ -138,6 +139,7 @@ class AiService:
                 user_id=user_id, task_id=task_id,
                 mode=AttemptMode.training if training_item_id is not None else AttemptMode.free_practice,
                 training_item_id=training_item_id,
+                active_seconds=active_seconds,
             )
             self.db.add(attempt)
             await self.db.flush()
