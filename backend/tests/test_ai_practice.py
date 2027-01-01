@@ -128,6 +128,46 @@ async def test_interview_requires_usable_audio_material(db_session, path):
     assert await load_ai_groups(db_session, quotas()) == []
 
 
+@pytest.mark.parametrize(
+    ("durations", "minimum", "estimated"),
+    [
+        ((None, None), 1, 6),
+        ((120, 150), 5, 6),
+        ((150, 180), 6, 6),
+        ((150, 181), 7, 7),
+    ],
+)
+async def test_interview_counts_only_usable_audio_and_buffers_once(
+    db_session, durations, minimum, estimated
+):
+    task_id, _ = await make_task(db_session, 2)
+    await db_session.execute(
+        update(TaskMaterial)
+        .where(TaskMaterial.task_id == task_id)
+        .values(duration_seconds=durations[0])
+    )
+    db_session.add_all(
+        [
+            TaskMaterial(
+                task_id=task_id,
+                material_type="audio",
+                file_path="media/speaking/interview/part2.mp3",
+                duration_seconds=durations[1],
+            ),
+            TaskMaterial(
+                task_id=task_id,
+                material_type="audio",
+                file_path="media/../unavailable.mp3",
+                duration_seconds=600,
+            ),
+        ]
+    )
+    await db_session.flush()
+    (group,) = await load_ai_groups(db_session, quotas())
+    assert group.task_type == "speaking_2"
+    assert (group.minimum_minutes, group.minutes) == (minimum, estimated)
+
+
 async def test_broken_tasks_do_not_hide_valid_candidates(db_session):
     _, _, letter_item = await make_letter(db_session)
     letter_item.prompt = "  \n"

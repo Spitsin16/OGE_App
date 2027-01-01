@@ -1,6 +1,8 @@
 """Read-only catalog of AI tasks available to an adaptive training session."""
 
-from sqlalchemy import String, case, cast, func, or_, select, tuple_
+from math import ceil
+
+from sqlalchemy import String, case, cast, func, null, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -17,14 +19,18 @@ from backend.app.schemas.access import AiQuotas
 from backend.app.scoring.ai_adapter import ORAL_TYPES
 from backend.app.scoring.content_identity import content_identity
 from backend.app.service.ai_quota import FORMATS
-from backend.app.service.practice import TaskGroup, usable_audio_reference
+from backend.app.service.practice import (
+    AUDIO_RESPONSE_BUFFER_SECONDS,
+    TaskGroup,
+    usable_audio_reference,
+)
 from backend.app.utils.reading_analysis import reading_text
 
 # Initial estimates for the entire task, including preparation.
 AI_MINUTES = {"writing_35": 30, "speaking_1": 4, "speaking_2": 6, "speaking_3": 5}
 
 
-def _ready_interview():
+def _ready_questions():
     # Six distinct positions in 1..6 are enforced by the table constraints.
     # Unverified questions can be used unless they explicitly require review.
     review = cast(InterviewQuestion.source_info["requires_review"], String)
@@ -38,12 +44,7 @@ def _ready_interview():
         )
         .scalar_subquery()
     )
-    audio = (
-        select(TaskMaterial.id)
-        .where(TaskMaterial.task_id == Task.id, usable_audio_reference())
-        .exists()
-    )
-    return (questions == 6) & audio
+    return questions == 6
 
 
 def _single_in_group(model):
@@ -95,12 +96,31 @@ async def load_ai_groups(db: AsyncSession, quotas: AiQuotas) -> list[TaskGroup]:
         .execution_options(autoflush=False)
     )
     if quotas.interview.remaining:
-        statement = statement.where(
-            or_(Task.task_type != "speaking_interview", _ready_interview())
+        audio = (
+            select(
+                TaskMaterial.task_id,
+                func.sum(TaskMaterial.duration_seconds).label("seconds"),
+            )
+            .where(usable_audio_reference())
+            .group_by(TaskMaterial.task_id)
+            .subquery()
         )
+        statement = (
+            statement.add_columns(audio.c.seconds)
+            .outerjoin(audio, audio.c.task_id == Task.id)
+            .where(
+                or_(
+                    Task.task_type != "speaking_interview",
+                    audio.c.task_id.is_not(None) & _ready_questions(),
+                )
+            )
+        )
+    else:
+        statement = statement.add_columns(null())
 
     groups = []
-    for task_id, task_type, exam_id, reference, source in await db.execute(statement):
+    rows = await db.execute(statement)
+    for task_id, task_type, exam_id, reference, source, seconds in rows:
         skill = ORAL_TYPES[task_type][1] if task_type in ORAL_TYPES else "writing_35"
         try:
             if skill == "speaking_1":
@@ -109,5 +129,17 @@ async def load_ai_groups(db: AsyncSession, quotas: AiQuotas) -> list[TaskGroup]:
         except (InvalidTaskAnswersError, ValueError):
             # A damaged reference or content hash must not block other groups.
             continue
-        groups.append(TaskGroup(task_id, skill, (exam_id,), key, AI_MINUTES[skill]))
+        minimum = 1
+        if skill == "speaking_2" and seconds is not None:
+            minimum = ceil((seconds + AUDIO_RESPONSE_BUFFER_SECONDS) / 60)
+        groups.append(
+            TaskGroup(
+                task_id,
+                skill,
+                (exam_id,),
+                key,
+                max(AI_MINUTES[skill], minimum),
+                minimum_minutes=minimum,
+            )
+        )
     return groups

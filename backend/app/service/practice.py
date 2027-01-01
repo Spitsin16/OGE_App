@@ -1,9 +1,5 @@
 """Whole groups and practice priorities shared by both selection flows."""
 
-from collections.abc import Mapping
-from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from itertools import groupby
 from math import ceil
 
@@ -18,7 +14,7 @@ from backend.app.models.task import (
     TaskItem,
     TaskMaterial,
 )
-from backend.app.scoring.calculator import SkillScore
+from backend.app.planning import TaskGroup
 from backend.app.scoring.closed_adapter import CLOSED_TASK_TYPES
 from backend.app.scoring.config import TASK_SPECS
 from backend.app.scoring.content_identity import content_identity
@@ -36,7 +32,6 @@ MINUTES_PER_NUMBER = {
 }
 AUDIO_FALLBACK_MINUTES = {"listening_1_4": 9, "listening_5": 10, "listening_6_11": 8}
 AUDIO_RESPONSE_BUFFER_SECONDS = 30
-COVERAGE_INTERVAL = timedelta(days=7)
 
 SHARED_MINUTES = {"listening_6_11": 2, "reading_13_19": 3}
 # Tie-break after coverage, fresh content and follow-ups. Equal ranks let
@@ -51,15 +46,6 @@ SIGNAL_ORDER = {
     DiagnosticSignal.CONSOLIDATE_SKILL: 2,
     DiagnosticSignal.MAINTAIN: 3,
 }
-
-
-@dataclass(frozen=True, slots=True)
-class TaskGroup:
-    task_id: int
-    task_type: str
-    exam_task_ids: tuple[int, ...]
-    content_key: str
-    minutes: int
 
 
 def usable_audio_reference():
@@ -153,6 +139,7 @@ async def load_closed_groups(
             SHARED_MINUTES.get(task_type, 0)
             + len(entries) * MINUTES_PER_NUMBER[task_type]
         )
+        audio_minutes = 1
         if task_type in AUDIO_FALLBACK_MINUTES:
             seconds = (group.seconds or 0) + AUDIO_RESPONSE_BUFFER_SECONDS
             audio_minutes = ceil(seconds / 60)
@@ -170,41 +157,7 @@ async def load_closed_groups(
                 tuple(row.exam_task_id for row in entries),
                 content_key,
                 minutes,
+                minimum_minutes=audio_minutes,
             )
         )
     return groups
-
-
-def ordered_practice(
-    groups: list[TaskGroup],
-    *,
-    minutes: int,
-    as_of: datetime,
-    profile: Mapping[str, SkillScore],
-    last_practiced: Mapping[str, datetime],
-    seen_content: Mapping[str, datetime],
-    coverage_after: timedelta = COVERAGE_INTERVAL,
-    pending_followups: AbstractSet[str] = frozenset(),
-) -> list[TaskGroup]:
-    oldest = datetime.min.replace(tzinfo=UTC)
-
-    def practice_order(group: TaskGroup):
-        skill = profile[group.task_type]
-        spec = TASK_SPECS[group.task_type]
-        last_seen = last_practiced.get(group.task_type, oldest)
-        overdue = as_of - last_seen >= coverage_after
-        return (
-            not overdue,
-            last_seen if overdue else as_of,
-            group.content_key in seen_content,
-            group.task_type not in pending_followups,
-            SIGNAL_ORDER[skill.signal],
-            skill.last_evidence_at or oldest,
-            -len(spec.numbers) * spec.max_score,
-            seen_content.get(group.content_key, oldest),
-            group.task_id,
-        )
-
-    return sorted(
-        (group for group in groups if group.minutes <= minutes), key=practice_order
-    )

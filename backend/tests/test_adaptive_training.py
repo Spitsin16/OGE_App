@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -10,12 +11,15 @@ from backend.app.models.subscription import Subscription
 from backend.app.models.task import TaskContentSource, TaskMaterial
 from backend.app.models.task_attempt import AttemptMode, TaskAttempt
 from backend.app.models.training import Training, TrainingItem, TrainingSelectionMode
+from backend.app.planning import PreparationGoal
+from backend.app.service.planning_context import personalize_practice
 from backend.app.service.subscription import SubscriptionService
 from backend.tests.access_helpers import grant_premium
 from backend.tests.conftest import TestSessionLocal
 from backend.tests.test_daily_plan import add_group
 from backend.tests.test_daily_schedule import send_answer, setup_student
 from backend.tests.test_registration_audit import seed_audit_sets
+from backend.tests.test_student_profile import create_profile
 from backend.tests.test_training import headers, register
 
 pytestmark = pytest.mark.anyio
@@ -72,6 +76,58 @@ async def test_automatic_requires_premium_before_creating_a_training(
     for user in (audit, free):
         assert (await start(client, user, 10)).status_code == 403
     await assert_no_training(db_session)
+
+
+async def test_profile_goal_uses_local_exam_day_and_expires_afterwards(
+    client, db_session, premium
+):
+    response = await create_profile(
+        client, premium["access_token"], target_grade=5, exam_date="2027-06-01"
+    )
+    assert response.status_code == 201, response.text
+    today = datetime(2027, 5, 31, 21, tzinfo=UTC)
+    for offset, expected in ((-1, 1), (0, 0), (24, None)):
+        goal, _ = await personalize_practice(
+            db_session, premium["user"]["id"], [], as_of=today + timedelta(hours=offset)
+        )
+        assert goal == PreparationGoal(5, expected)
+
+
+async def test_real_answers_change_both_previews_but_not_started_training(
+    client, db_session, premium
+):
+    auth = headers(premium)
+    fresh_id, _ = await add_words(db_session)
+    await db_session.commit()
+
+    async def record_set(seconds):
+        task, entries = await add_words(db_session)
+        tasks = [{"task_id": task, "exam_task_id": exam.id} for exam, _ in entries]
+        await db_session.commit()
+        for item in tasks:
+            response = await send_answer(
+                client, db_session, premium, item, active_seconds=seconds
+            )
+            assert response.status_code == 200, response.text
+
+    async def preview_minutes():
+        response = await client.get("/daily-plan/today?minutes=15", headers=auth)
+        assert response.status_code == 200, response.text
+        return response.json()["estimated_minutes"]
+
+    assert await preview_minutes() == 6
+    for _ in range(3):
+        await record_set(100)
+    # Three 10-minute observations and the baseline of 6 minutes give 8.
+    assert await preview_minutes() == 8
+    assert (await start(client, premium, 7)).status_code == 409
+    response = await start(client, premium, 8)
+    assert response.status_code == 200, response.text
+    planned = response.json()
+    assert {row["task_id"] for row in planned["items"]} == {fresh_id}
+    assert planned["estimated_minutes"] == 8
+    await record_set(120)
+    assert (await client.get(f"{AUTOMATIC}/active", headers=auth)).json() == planned
 
 
 async def test_automatic_accepts_only_an_integer_budget(client, db_session, premium):

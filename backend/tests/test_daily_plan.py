@@ -220,6 +220,22 @@ async def test_confirmed_skill_can_get_separate_review_when_due(db_session):
     assert after_break.steps[-1].groups[0].task_id == new_grammar
 
 
+async def test_mastered_material_can_be_due_even_after_recent_practice(db_session):
+    user_id = await add_user(db_session, "planner-spaced-review@example.com")
+    solved = []
+    for day in (30, 28, 26, 24, 21, 19, 17, 15, 13, 11, 9, 8, 1):
+        task, entries = await add_group(db_session, numbers=(20, 21))
+        solved.append(task)
+        for entry in entries:
+            await add_answer(db_session, user_id, entry, "yes", NOW - timedelta(days=day))
+    reading, _ = await add_group(db_session, "reading_13_19", (13, 14))
+    await db_session.commit()
+    plan = await build(db_session, user_id, 15)
+    practice, review = plan.steps
+    assert practice.kind == "practice" and practice.groups[0].task_id == reading
+    assert review.kind == "review" and review.groups[0].task_id == solved[0]
+
+
 async def test_planner_covers_every_scoring_signal():
     assert set(SIGNAL_ORDER) == set(DiagnosticSignal)
 

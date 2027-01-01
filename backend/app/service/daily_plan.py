@@ -4,12 +4,21 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.planning import (
+    COVERAGE_INTERVAL,
+    DEFAULT_GOAL,
+    PreparationGoal,
+    TaskGroup,
+    choose_groups,
+    rank_groups,
+    study_date,
+)
 from backend.app.schemas.theory import (
     THEORY_CATALOG_PATH,
     TheoryLesson,
@@ -19,13 +28,8 @@ from backend.app.scoring.calculator import SkillScore, calculate_profile
 from backend.app.scoring.closed_repository import load_closed_history
 from backend.app.scoring.evidence import Assistance, AttemptEvidence, utc
 from backend.app.scoring.priority import DiagnosticSignal
-from backend.app.service.practice import (
-    COVERAGE_INTERVAL,
-    SIGNAL_ORDER,
-    TaskGroup,
-    load_closed_groups,
-    ordered_practice,
-)
+from backend.app.service.planning_context import personalize_practice
+from backend.app.service.practice import SIGNAL_ORDER, load_closed_groups
 from backend.app.service.practice_reservations import active_training_content
 
 ERROR_REVIEW_MINUTES = 3
@@ -91,6 +95,7 @@ class DailyPlanService:
             for group in await load_closed_groups(self.db)
             if group.content_key not in reserved
         ]
+        goal, groups = await personalize_practice(self.db, user_id, groups, as_of=as_of)
         return _build_plan(
             user_id,
             minutes,
@@ -99,6 +104,7 @@ class DailyPlanService:
             history.evidence,
             groups,
             coverage_after,
+            goal=goal,
             audit_completed_at=history.audit_completed_at,
             lessons=load_theory_lessons(self.theory_catalog_path),
             completed_lesson_ids=completed_lesson_ids,
@@ -107,19 +113,12 @@ class DailyPlanService:
         )
 
 
-def _due_review_types(as_of, review_after, profile, last_practiced):
-    due = set()
-    for task_type, last_seen in last_practiced.items():
-        if as_of - last_seen < review_after:
-            continue
-        skill = profile[task_type]
-        # A stale assessment warrants a review only if mastery was confirmed.
-        if skill.signal is DiagnosticSignal.MAINTAIN or (
-            skill.signal is DiagnosticSignal.REFRESH_EVIDENCE
-            and skill.assessment_signal is DiagnosticSignal.MAINTAIN
-        ):
-            due.add(task_type)
-    return due
+def _mastered(skill: SkillScore) -> bool:
+    # A stale assessment warrants a review only if mastery was confirmed.
+    return skill.signal is DiagnosticSignal.MAINTAIN or (
+        skill.signal is DiagnosticSignal.REFRESH_EVIDENCE
+        and skill.assessment_signal is DiagnosticSignal.MAINTAIN
+    )
 
 
 def _choose_lesson(
@@ -163,6 +162,7 @@ def _build_plan(
     groups: list[TaskGroup],
     coverage_after: timedelta = COVERAGE_INTERVAL,
     *,
+    goal: PreparationGoal = DEFAULT_GOAL,
     audit_completed_at: datetime | None = None,
     lessons: tuple[TheoryLesson, ...] = (),
     completed_lesson_ids: AbstractSet[str] = frozenset(),
@@ -181,10 +181,15 @@ def _build_plan(
         key=lambda result: (result.received_at, result.attempt_id),
     )
     last_practiced = {}
+    active_days = set()
     first_by_content = {}
     latest_by_position = {}
     for result in graded:
-        last_practiced[result.task_type] = result.received_at
+        at = result.submitted_at
+        active_days.add(study_date(at))
+        last_practiced[result.task_type] = max(
+            at, last_practiced.get(result.task_type, at)
+        )
         first_by_content.setdefault(result.group_key, result)
         for position in result.positions:
             key = (result.group_key, result.exam_number, position.position)
@@ -201,47 +206,37 @@ def _build_plan(
             del pending_followups[result.task_type]
 
     seen_content = {result.group_key: result.received_at for result in graded}
-    oldest = datetime.min.replace(tzinfo=UTC)
-
-    ordered = ordered_practice(
+    candidates = rank_groups(
         groups,
         minutes=minutes,
         as_of=as_of,
         profile=profile,
         last_practiced=last_practiced,
+        active_days=active_days,
         seen_content=seen_content,
         coverage_after=coverage_after,
+        goal=goal,
         pending_followups=pending_followups.keys(),
     )
-    if not ordered:
+    if not candidates:
         return DailyPlanPreview(minutes, ())
 
-    earliest = min(last_practiced.get(group.task_type, oldest) for group in ordered)
-    overdue_types = {
-        group.task_type
-        for group in ordered
-        if last_practiced.get(group.task_type, oldest) == earliest
-        and as_of - earliest >= coverage_after
-    }
-    fresh = [group for group in ordered if group.content_key not in seen_content]
-    needs_revisit = overdue_types - {group.task_type for group in fresh}
-    anchors = [
-        group
-        for group in ordered
-        if group.content_key not in seen_content or group.task_type in needs_revisit
-    ] or ordered
-    best_by_type = {}
-    shortest_by_type = {}
-    for group in anchors:
-        best_by_type.setdefault(group.task_type, group)
-        previous = shortest_by_type.get(group.task_type)
-        if previous is None or group.minutes < previous.minutes:
-            shortest_by_type[group.task_type] = group
-    shortlist = tuple(
-        dict.fromkeys([*best_by_type.values(), *shortest_by_type.values()])
-    )
-
-    due = _due_review_types(as_of, review_after, profile, last_practiced)
+    # Once a format runs out of new material, allow one spaced repetition
+    # of that format. New grammar should not crowd out listening forever.
+    available = {c.group.task_type for c in candidates if not c.familiar}
+    practice = []
+    for option in candidates:
+        group = option.group
+        if not option.familiar:
+            practice.append(option)
+        elif (
+            group.task_type not in available
+            and as_of - seen_content[group.content_key] >= review_after
+        ):
+            practice.append(option)
+            available.add(group.task_type)
+    if not practice:
+        practice = [min(candidates, key=lambda c: seen_content[c.group.content_key])]
 
     wrong_by_attempt = defaultdict(list)
     for result, position in latest_by_position.values():
@@ -266,151 +261,62 @@ def _build_plan(
                 PlanStep("work_on_errors", (group,), result.attempt_id, positions)
             )
 
-    def value(steps: tuple[PlanStep, ...]):
-        by_kind = {step.kind: step for step in steps}
-        practice_groups = by_kind["practice"].groups
-        practice_types = {group.task_type for group in practice_groups}
-        follows_review = any(
-            group.task_type in pending_followups
-            and group.content_key not in seen_content
-            for group in practice_groups
-        )
-        review = by_kind.get("review")
-        exercised = practice_types | (
-            {group.task_type for group in review.groups} if review else set()
-        )
-        theory = by_kind.get("theory")
-        return (
-            bool(exercised & overdue_types),
-            follows_review,
-            theory is not None and theory.lesson.task_type in practice_types,
-            review is not None,
-            theory is not None,
-            "work_on_errors" in by_kind,
-        )
-
-    options = (
-        _compose_plan(
-            minutes,
-            anchor,
-            ordered,
-            fresh,
-            due if allow_review else set(),
-            errors,
-            lessons,
-            completed_lesson_ids,
-            profile,
-        )
-        for anchor in shortlist
-        for allow_review in ((True, False) if lessons and due else (True,))
+    # Keep room for practice. Otherwise a 3-minute error step could prevent
+    # a student with a 15-minute budget from ever seeing a 13-minute set.
+    overdue = max(option.coverage_bonus for option in practice)
+    practice_floor = min(
+        option.group.minutes for option in practice if option.coverage_bonus == overdue
     )
-    return DailyPlanPreview(minutes, max(options, key=value))
-
-
-def _compose_plan(
-    minutes: int,
-    first: TaskGroup,
-    ordered: list[TaskGroup],
-    fresh: list[TaskGroup],
-    due: set[str],
-    errors: list[PlanStep],
-    lessons: tuple[TheoryLesson, ...],
-    completed_lesson_ids: AbstractSet[str],
-    profile: Mapping[str, SkillScore],
-) -> tuple[PlanStep, ...]:
-    review = None
-    if first.task_type in due:
-        other = next(
-            (
-                group
-                for group in fresh
-                if group.task_type != first.task_type
-                and group.content_key != first.content_key
-                and first.minutes + group.minutes <= minutes
-            ),
-            None,
-        )
-        if other is not None:
-            review, first = first, other
-    if review is None:
-        review = next(
-            (
-                group
-                for group in ordered
-                if group.task_type in due
-                and group.task_type != first.task_type
-                and group.content_key != first.content_key
-                and first.minutes + group.minutes <= minutes
-            ),
-            None,
-        )
-
-    remaining = minutes - first.minutes
-    practice = [first]
-    kinds = Counter([first.task_type])
-    selected = {first.content_key}
-    if review is not None:
-        selected.add(review.content_key)
-        remaining -= review.minutes
-
     lesson = _choose_lesson(
         lessons,
         completed_lesson_ids,
         profile,
-        first.task_type,
-        min(remaining, minutes // 5),
+        practice[0].group.task_type,
+        min(minutes - practice_floor, minutes // 5),
     )
-    if lesson is not None:
-        remaining -= lesson.estimated_minutes
-        if lesson.task_type != first.task_type:
-            companion = next(
-                (
-                    group
-                    for group in fresh
-                    if group.task_type == lesson.task_type
-                    and group.content_key not in selected
-                    and group.minutes <= remaining
-                ),
-                None,
-            )
-            if companion is not None:
-                practice.append(companion)
-                kinds[companion.task_type] += 1
-                selected.add(companion.content_key)
-                remaining -= companion.minutes
+    remaining = minutes - (lesson.estimated_minutes if lesson else 0)
+    error_step = None
+    if errors and remaining >= practice_floor + ERROR_REVIEW_MINUTES:
+        for error in errors:
+            key = error.groups[0].content_key
+            if any(
+                option.group.content_key != key
+                and option.coverage_bonus == overdue
+                and option.group.minutes <= remaining - error.minutes
+                for option in practice
+            ):
+                error_step = error
+                remaining -= error.minutes
+                practice = [
+                    option for option in practice if option.group.content_key != key
+                ]
+                break
 
-    error_step = next(
+    selected = choose_groups(practice, remaining)
+    # Use the interval for this material when revisiting an old set, and
+    # the interval for the skill when consolidating it with a new set.
+    cutoff = as_of - review_after
+    review = next(
         (
-            step
-            for step in errors
-            if step.minutes <= remaining and step.groups[0].content_key not in selected
+            group
+            for group in selected
+            if _mastered(profile[group.task_type])
+            and seen_content.get(
+                group.content_key, last_practiced.get(group.task_type, as_of)
+            )
+            <= cutoff
+            and any(other.task_type != group.task_type for other in selected)
         ),
         None,
     )
-    if error_step is not None:
-        selected.add(error_step.groups[0].content_key)
-        remaining -= error_step.minutes
-
-    while remaining:
-        candidates = [
-            group
-            for group in fresh
-            if group.content_key not in selected and group.minutes <= remaining
-        ]
-        if not candidates:
-            break
-        group = min(candidates, key=lambda group: kinds[group.task_type])
-        practice.append(group)
-        kinds[group.task_type] += 1
-        selected.add(group.content_key)
-        remaining -= group.minutes
-
     steps = []
-    if lesson is not None:
+    if lesson:
         steps.append(PlanStep("theory", lesson=lesson))
-    steps.append(PlanStep("practice", tuple(practice)))
-    if error_step is not None:
+    steps.append(
+        PlanStep("practice", tuple(group for group in selected if group != review))
+    )
+    if error_step:
         steps.append(error_step)
-    if review is not None:
+    if review:
         steps.append(PlanStep("review", (review,)))
-    return tuple(steps)
+    return DailyPlanPreview(minutes, tuple(steps))
