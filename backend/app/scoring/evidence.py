@@ -78,6 +78,15 @@ class AttemptEvidence:
     substantive: bool = True
     # Gate zeros must not be passed as measured criterion scores.
     metadata: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    # Trusted concept coverage, not inferred from a generic correct answer.
+    assessed_tags: tuple[str, ...] = ()
+    # True/False from actual AuditItem linkage, not from quotas or UI mode.
+    # None lets standalone callers use the declared source mode.
+    audit_observation: bool | None = None
+
+    @property
+    def belongs_to_audit(self) -> bool:
+        return self.mode == "audit" if self.audit_observation is None else self.audit_observation
 
     def __post_init__(self):
         for name in ("user_id", "attempt_id", "task_id", "revision", "exam_number"):
@@ -101,6 +110,8 @@ class AttemptEvidence:
         object.__setattr__(self, "received_at", utc(self.received_at))
         if self.received_at < self.submitted_at:
             raise ValueError("evaluation precedes submission")
+        if self.audit_observation is not None and type(self.audit_observation) is not bool:
+            raise ValueError("audit_observation must be bool or None")
         if type(self.substantive) is not bool:
             raise ValueError("substantive must be boolean")
         if not isinstance(self.positions, tuple) or not all(isinstance(p, Position) for p in self.positions):
@@ -112,11 +123,15 @@ class AttemptEvidence:
             for p in self.metadata
         ):
             raise ValueError("metadata must be an immutable tuple of string pairs")
-        for tag in self.error_tags:
-            _key(tag, "error tag")
-        if len(set(self.error_tags)) != len(self.error_tags):
-            raise ValueError("duplicate error tags")
-        object.__setattr__(self, "error_tags", tuple(sorted(self.error_tags)))
+        for name in ("error_tags", "assessed_tags"):
+            tags = getattr(self, name)
+            if not isinstance(tags, tuple):
+                raise ValueError(f"{name} must be an immutable tuple")
+            for tag in tags:
+                _key(tag, name)
+            if len(set(tags)) != len(tags):
+                raise ValueError(f"duplicate {name}")
+            object.__setattr__(self, name, tuple(sorted(tags)))
         for name, upper in (("duration_seconds", None), ("difficulty", 1.0)):
             v = getattr(self, name)
             if v is not None and (type(v) not in (int, float) or not isfinite(v) or v < 0 or
@@ -124,7 +139,7 @@ class AttemptEvidence:
                 raise ValueError(f"invalid {name}")
 
         if self.status is not Status.GRADED:
-            if self.positions or self.criteria or self.error_tags:
+            if self.positions or self.criteria or self.error_tags or self.assessed_tags:
                 raise ValueError("non-final/unreliable records must not carry scored evidence")
             if self.status is Status.SKIPPED and self.substantive:
                 raise ValueError("skipped attempt cannot be substantive")

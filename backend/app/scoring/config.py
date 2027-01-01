@@ -4,7 +4,7 @@ from math import isfinite
 from types import MappingProxyType
 from typing import Final
 
-VERSION: Final = "2.0.1"
+VERSION: Final = "2.3.0"
 
 @dataclass(frozen=True, slots=True)
 class TaskSpec:
@@ -50,6 +50,7 @@ class ScoringConfig:
     # Minimum preliminary evidence, less strict than mastery requirements.
     diagnostic_min_effective_tasks: float = 3.0
     diagnostic_min_groups: int = 2
+    diagnostic_progress_delta: float = 0.05
     mastery_accuracy: float = 0.85
     mastery_recent_accuracy: float = 0.80
     mastery_stability: float = 0.80
@@ -58,9 +59,13 @@ class ScoringConfig:
     recurring_error_groups: int = 2
     # Fixed versioned calendar: not client-controlled; UTC+3 for the Russian MVP.
     study_day_utc_offset_hours: int = 3
+    # Freshness measures the age of the evidence, not knowledge retention.
+    freshness_half_life_days: float = 30.0
+    # A threshold crossing alone is not material disagreement.
+    diagnostic_disagreement_delta: float = 0.05
 
     def __post_init__(self):
-        for name in ("half_life_days", "effective_tasks_target", "dependent_group_cap", "daily_cap", "diagnostic_min_effective_tasks"):
+        for name in ("half_life_days", "effective_tasks_target", "dependent_group_cap", "daily_cap", "diagnostic_min_effective_tasks", "freshness_half_life_days"):
             v = getattr(self, name)
             if type(v) not in (int, float) or not isfinite(v) or v <= 0:
                 raise ValueError(f"{name} must be finite and positive")
@@ -79,6 +84,10 @@ class ScoringConfig:
             raise ValueError("mastery requires spaced evidence")
         if self.min_trend_days < 4 or self.min_stability_days < 2 or self.recurring_error_groups < 2:
             raise ValueError("trend/stability/recurring errors require independent observations")
+        for name in ("diagnostic_progress_delta", "diagnostic_disagreement_delta"):
+            v = getattr(self, name)
+            if type(v) not in (int, float) or not isfinite(v) or not 0 < v <= 1:
+                raise ValueError(f"{name} must be in (0, 1]")
         for name in ("mastery_accuracy", "mastery_recent_accuracy", "mastery_stability"):
             v = getattr(self, name)
             if type(v) not in (int, float) or not isfinite(v) or not 0 <= v <= 1:
