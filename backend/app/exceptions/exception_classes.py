@@ -52,6 +52,9 @@ class TrainingNotCompletedError(AppError):
 class TrainingCheckPendingError(AppError):
     status_code = 409
 
+class TrainingSelectionConflictError(AppError):
+    status_code = 409
+
 class AICheckUnavailableError(AppError):
     status_code = 502
 

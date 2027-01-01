@@ -14,7 +14,7 @@ from backend.app.models.task_attempt import (
     TaskAttempt,
     TaskItemAnswer,
 )
-from backend.app.models.training import Training, TrainingItem
+from backend.app.models.training import Training, TrainingItem, TrainingSelectionMode
 from backend.app.service.access import AccessService
 from backend.app.service.audit import AuditService
 from backend.app.service.tasks import TaskService
@@ -73,6 +73,7 @@ class TaskAnswerService:
                     TrainingItem.exam_task_id == exam_task_id,
                 )
                 .with_for_update(of=Training)
+                .execution_options(populate_existing=True)
             )
 
             if training is None:
@@ -84,6 +85,9 @@ class TaskAnswerService:
                 raise TrainingAlreadyCompletedError(
                     "Training is already completed"
                 )
+
+            if training.selection_mode == TrainingSelectionMode.automatic:
+                await AccessService(self.db).require_adaptive_training(user_id, lock=True)
 
         if daily_plan_task_id is not None:
             if not any(answer.answer.strip() for answer in answers):

@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.exceptions.exception_classes import TrainingCheckPendingError
@@ -39,6 +39,29 @@ async def cancel_assessment(
         job.evaluation = None
     await settle_ai_check(db, job.ai_check_id, succeeded=False)
     job.ai_check_id = None
+
+
+async def open_oral_checks(
+    db: AsyncSession, user_id: int, item_ids: list[int]
+) -> dict[int, dict]:
+    """Recover the IDs needed for polling after the student closes the app."""
+    if not item_ids:
+        return {}
+    rows = await db.execute(
+        union_all(
+            *(
+                select(model.training_item_id, model.id, model.status).where(
+                    model.user_id == user_id,
+                    model.training_item_id.in_(item_ids),
+                    model.status.in_(("pending", "needs_retry")),
+                )
+                for model in (SpeechRecognitionJob, OralAssessment)
+            )
+        )
+    )
+    return {
+        item_id: {"id": job_id, "status": status} for item_id, job_id, status in rows
+    }
 
 
 async def require_assessments_finished(db: AsyncSession, training_id: int) -> None:
