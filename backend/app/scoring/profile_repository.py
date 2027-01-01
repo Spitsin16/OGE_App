@@ -19,7 +19,7 @@ from .ai_adapter import letter_evidence, oral_evidence
 from .calculator import KnowledgeProfile, calculate_profile
 from .closed_repository import load_closed_history
 from .config import DEFAULT_CONFIG, ScoringConfig
-from .evidence import utc
+from .evidence import AttemptEvidence, utc
 
 
 async def calculate_knowledge_profile(
@@ -30,6 +30,18 @@ async def calculate_knowledge_profile(
     config: ScoringConfig = DEFAULT_CONFIG,
 ) -> KnowledgeProfile:
     """Calculate on demand without mutating results or requiring a saved profile."""
+    profile, _ = await load_profile_with_evidence(db, user_id, as_of=as_of, config=config)
+    return profile
+
+
+async def load_profile_with_evidence(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    as_of: datetime,
+    config: ScoringConfig = DEFAULT_CONFIG,
+) -> tuple[KnowledgeProfile, tuple[AttemptEvidence, ...]]:
+    """Keep practice history and priorities on the same set of observations."""
     as_of = utc(as_of)
     history = await load_closed_history(db, user_id, as_of=as_of)
     evidence = list(history.evidence)
@@ -88,5 +100,7 @@ async def calculate_knowledge_profile(
                     observation = replace(observation, audit_observation=attempt is not None and attempt.id in audit_ids)
                 evidence.append(observation)
 
-    return calculate_profile(user_id, evidence, as_of=as_of, config=config,
-                             audit_completed_at=completed_at)
+    profile = calculate_profile(
+        user_id, evidence, as_of=as_of, config=config, audit_completed_at=completed_at
+    )
+    return profile, tuple(evidence)

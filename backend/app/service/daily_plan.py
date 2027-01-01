@@ -5,72 +5,31 @@ from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from itertools import groupby
-from math import ceil
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.models.task import (
-    ExamTask,
-    Task,
-    TaskContentSource,
-    TaskItem,
-    TaskMaterial,
-)
 from backend.app.schemas.theory import (
     THEORY_CATALOG_PATH,
     TheoryLesson,
     load_theory_lessons,
 )
 from backend.app.scoring.calculator import SkillScore, calculate_profile
-from backend.app.scoring.closed_adapter import CLOSED_TASK_TYPES
 from backend.app.scoring.closed_repository import load_closed_history
-from backend.app.scoring.config import TASK_SPECS
-from backend.app.scoring.content_identity import content_identity
 from backend.app.scoring.evidence import Assistance, AttemptEvidence, utc
 from backend.app.scoring.priority import DiagnosticSignal
+from backend.app.service.practice import (
+    COVERAGE_INTERVAL,
+    SIGNAL_ORDER,
+    TaskGroup,
+    load_closed_groups,
+    ordered_practice,
+)
+from backend.app.service.practice_reservations import active_training_content
 
-# Initial estimates for comparing whole groups. Replace with measured timings when available.
-MINUTES_PER_NUMBER = {
-    "listening_1_4": 2,
-    "listening_5": 6,
-    "listening_6_11": 1,
-    "reading_12": 6,
-    "reading_13_19": 1,
-    "grammar_20_28": 1,
-    "word_formation_29_34": 1,
-}
-AUDIO_FALLBACK_MINUTES = {"listening_1_4": 9, "listening_5": 10, "listening_6_11": 8}
-AUDIO_RESPONSE_BUFFER_SECONDS = 30
 ERROR_REVIEW_MINUTES = 3
 ERROR_REVIEW_MAX_POSITIONS = 2
-COVERAGE_INTERVAL = timedelta(days=7)
-
-SHARED_MINUTES = {"listening_6_11": 2, "reading_13_19": 3}
-# Tie-break after coverage, fresh content and follow-ups. Equal ranks let
-# recency and exam weight decide within each group of diagnostic actions.
-SIGNAL_ORDER = {
-    DiagnosticSignal.RECOVER_SKILL: 0,
-    DiagnosticSignal.IMPROVE_SKILL: 0,
-    DiagnosticSignal.VALIDATE_SKILL: 1,
-    DiagnosticSignal.VERIFY_PROGRESS: 1,
-    DiagnosticSignal.REFRESH_EVIDENCE: 1,
-    DiagnosticSignal.COLLECT_EVIDENCE: 1,
-    DiagnosticSignal.CONSOLIDATE_SKILL: 2,
-    DiagnosticSignal.MAINTAIN: 3,
-}
-
-
-@dataclass(frozen=True, slots=True)
-class TaskGroup:
-    task_id: int
-    task_type: str
-    exam_task_ids: tuple[int, ...]
-    content_key: str
-    minutes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +85,12 @@ class DailyPlanService:
 
         as_of = utc(as_of)
         history = await load_closed_history(self.db, user_id, as_of=as_of)
-        groups = await self._load_catalog()
+        reserved = await active_training_content(self.db, user_id)
+        groups = [
+            group
+            for group in await load_closed_groups(self.db)
+            if group.content_key not in reserved
+        ]
         return _build_plan(
             user_id,
             minutes,
@@ -141,89 +105,6 @@ class DailyPlanService:
             reviewed_errors=reviewed_errors,
             error_followups=error_followups,
         )
-
-    async def _load_catalog(self) -> list[TaskGroup]:
-        audio = (
-            select(
-                TaskMaterial.task_id,
-                func.count().label("files"),
-                func.count(TaskMaterial.duration_seconds).label("measured_files"),
-                func.sum(TaskMaterial.duration_seconds).label("seconds"),
-            )
-            .where(
-                TaskMaterial.material_type == "audio",
-                TaskMaterial.file_path.is_not(None),
-                TaskMaterial.file_path != "",
-            )
-            .group_by(TaskMaterial.task_id)
-            .subquery()
-        )
-        is_listening = Task.task_type.in_(AUDIO_FALLBACK_MINUTES)
-        answerable_positions = (
-            select(func.count(TaskItem.id))
-            .where(
-                TaskItem.exam_task_id == ExamTask.id,
-                TaskItem.task_id == Task.id,
-                func.cardinality(TaskItem.correct_answers) > 0,
-            )
-            .scalar_subquery()
-        )
-        rows = await self.db.execute(
-            select(
-                Task.id.label("task_id"),
-                Task.task_type,
-                ExamTask.id.label("exam_task_id"),
-                ExamTask.exam_number,
-                TaskContentSource,
-                answerable_positions.label("answerable_positions"),
-                audio.c.files,
-                audio.c.measured_files,
-                audio.c.seconds,
-            )
-            .join(ExamTask, ExamTask.task_id == Task.id)
-            .outerjoin(TaskContentSource, TaskContentSource.task_id == Task.id)
-            .outerjoin(audio, audio.c.task_id == Task.id)
-            .where(
-                Task.exam_part == "written",
-                Task.task_type.in_(CLOSED_TASK_TYPES),
-                (~is_listening | audio.c.files.is_not(None)),
-            )
-            .order_by(Task.id, ExamTask.exam_number)
-        )
-        groups = []
-        for task_id, entries in groupby(rows, key=lambda row: row.task_id):
-            entries = tuple(entries)
-            group = entries[0]
-            task_type = group.task_type
-            spec = TASK_SPECS[task_type]
-            if not all(
-                row.answerable_positions == spec.positions
-                and row.exam_number in spec.numbers
-                for row in entries
-            ):
-                continue
-            minutes = (
-                SHARED_MINUTES.get(task_type, 0)
-                + len(entries) * MINUTES_PER_NUMBER[task_type]
-            )
-            if task_type in AUDIO_FALLBACK_MINUTES:
-                seconds = (group.seconds or 0) + AUDIO_RESPONSE_BUFFER_SECONDS
-                audio_minutes = ceil(seconds / 60)
-                if group.measured_files < group.files:
-                    audio_minutes = max(
-                        audio_minutes, AUDIO_FALLBACK_MINUTES[task_type]
-                    )
-                minutes = max(minutes, audio_minutes)
-            groups.append(
-                TaskGroup(
-                    task_id,
-                    task_type,
-                    tuple(row.exam_task_id for row in entries),
-                    content_identity(task_id, group.TaskContentSource)[0],
-                    minutes,
-                )
-            )
-        return groups
 
 
 def _due_review_types(as_of, review_after, profile, last_practiced):
@@ -322,25 +203,15 @@ def _build_plan(
     seen_content = {result.group_key: result.received_at for result in graded}
     oldest = datetime.min.replace(tzinfo=UTC)
 
-    def practice_order(group: TaskGroup):
-        skill = profile[group.task_type]
-        spec = TASK_SPECS[group.task_type]
-        last_seen = last_practiced.get(group.task_type, oldest)
-        overdue = as_of - last_seen >= coverage_after
-        return (
-            not overdue,
-            last_seen if overdue else as_of,
-            group.content_key in seen_content,
-            group.task_type not in pending_followups,
-            SIGNAL_ORDER[skill.signal],
-            skill.last_evidence_at or oldest,
-            -len(spec.numbers) * spec.max_score,
-            seen_content.get(group.content_key, oldest),
-            group.task_id,
-        )
-
-    ordered = sorted(
-        (group for group in groups if group.minutes <= minutes), key=practice_order
+    ordered = ordered_practice(
+        groups,
+        minutes=minutes,
+        as_of=as_of,
+        profile=profile,
+        last_practiced=last_practiced,
+        seen_content=seen_content,
+        coverage_after=coverage_after,
+        pending_followups=pending_followups.keys(),
     )
     if not ordered:
         return DailyPlanPreview(minutes, ())
