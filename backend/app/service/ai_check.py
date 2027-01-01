@@ -9,18 +9,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.exceptions.exception_classes import (
     AICheckUnavailableError,
     InvalidTaskAnswersError,
+    TaskNotFoundError,
     TrainingAlreadyCompletedError,
     TrainingItemAlreadyAnsweredError,
-    TaskNotFoundError,
 )
 from backend.app.models.task import ExamTask, Task, TaskItem, TaskMaterial
 from backend.app.models.task_attempt import (
-    AttemptMode, ExamTaskResult, LetterEvaluation, TaskAttempt, TaskItemAnswer,
+    AttemptMode,
+    ExamTaskResult,
+    LetterEvaluation,
+    TaskAttempt,
+    TaskItemAnswer,
 )
 from backend.app.models.training import Training, TrainingItem
-from backend.app.schemas.latter import LetterCheckResult, LetterResponse
+from backend.app.schemas.latter import LetterCheckResult, LetterResponse, LetterSummary
+from backend.app.service.access import AccessService
+from backend.app.service.ai_quota import lock_ai_reservation, release_ai_check
 from backend.app.service.audit import AuditService
-from backend.app.service.audit_ai import reserve_audit_ai_check, release_audit_ai_check, lock_audit_ai_reservation
 from backend.app.service.tasks import TaskService
 from backend.app.utils.letter.letter import prepare_letter
 from backend.app.utils.letter.letter_prompt import build_letter_prompt
@@ -56,7 +61,7 @@ class AiService:
         if existing is not None:
             raise TrainingItemAlreadyAnsweredError("This training task has already been answered")
 
-    async def get_letter_result(self, user_id: int, result_id: int) -> LetterResponse:
+    async def get_letter_result(self, user_id: int, result_id: int) -> LetterResponse | LetterSummary:
         row = (await self.db.execute(
             select(ExamTaskResult, TaskAttempt, LetterEvaluation, TaskItemAnswer)
             .join(TaskAttempt, TaskAttempt.id == ExamTaskResult.attempt_id)
@@ -67,11 +72,17 @@ class AiService:
         if row is None:
             raise TaskNotFoundError("Letter result not found")
         exam_result, attempt, evaluation, answer = row
-        return LetterResponse(
-            k1=evaluation.k1, k2=evaluation.k2, k3=evaluation.k3, k4=evaluation.k4,
-            feedback=evaluation.feedback, attempt_id=attempt.id,
+        summary = LetterSummary(
+            attempt_id=attempt.id,
             exam_task_result_id=exam_result.id, total_score=exam_result.score,
             max_score=exam_result.max_score, word_count=prepare_letter(answer.answer or "")["word_count"],
+        )
+        if not (await AccessService(self.db).resolve(user_id)).features.ai_tasks:
+            return summary
+        return LetterResponse(
+            **summary.model_dump(),
+            k1=evaluation.k1, k2=evaluation.k2, k3=evaluation.k3, k4=evaluation.k4,
+            feedback=evaluation.feedback,
         )
 
     async def check_letter(
@@ -102,7 +113,9 @@ class AiService:
             ).order_by(TaskMaterial.id)
         )).all()
         task_text = "\n\n".join([task.instruction, *materials, items[0].prompt])
-        reservation_id = await reserve_audit_ai_check(self.db, user_id, "written", 35)
+        reservation_id = await AccessService(self.db).reserve_ai_check(
+            user_id, "written", 35, training_item_id=training_item_id
+        )
 
         try:
             scoring_basis = "rubric"
@@ -152,13 +165,12 @@ class AiService:
                 exam_task_result_id=exam_result.id, total_score=total_score,
                 max_score=10, word_count=prepared["word_count"],
             )
-            if reservation_id is not None:
-                check = await lock_audit_ai_reservation(self.db, reservation_id)
-                check.status = "used"
+            check = await lock_ai_reservation(self.db, reservation_id)
+            check.status = "used"
             await self.db.commit()
             return result_data
         except IntegrityError as error:
-            await release_audit_ai_check(self.db, reservation_id)
+            await release_ai_check(self.db, reservation_id)
             constraint = getattr(error.orig, "constraint_name", None) or getattr(
                 getattr(error.orig, "__cause__", None), "constraint_name", None
             )
@@ -166,5 +178,5 @@ class AiService:
                 raise TrainingItemAlreadyAnsweredError("This training task has already been answered") from error
             raise
         except (Exception, CancelledError):
-            await release_audit_ai_check(self.db, reservation_id)
+            await release_ai_check(self.db, reservation_id)
             raise

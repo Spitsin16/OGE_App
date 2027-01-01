@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 
 from backend.app.database import get_db
 from backend.app.main import app
-from backend.app.models.audit import AuditAiCheck
+from backend.app.models.ai_check import AiCheckReservation
 from backend.app.models.task_attempt import TaskAttempt
 from backend.app.scoring.profile_repository import calculate_knowledge_profile
 from backend.tests.conftest import TestSessionLocal
@@ -112,7 +112,7 @@ async def test_finishing_training_cancels_oral_assessment_and_releases_audit_slo
         )
         async with TestSessionLocal() as db:
             assert await db.scalar(select(func.count(TaskAttempt.id))) == 0
-            assert await db.scalar(select(func.count(AuditAiCheck.id))) == 0
+            assert await db.scalar(select(func.count(AiCheckReservation.id))) == 0
 
             uid = user["user"]["id"]
             prior = await calculate_knowledge_profile(db, uid, as_of=before_finish)
@@ -125,4 +125,4 @@ async def test_finishing_training_cancels_oral_assessment_and_releases_audit_slo
         retry = await client.post(submit_path, headers=auth, data=data, files=files)
         assert retry.status_code == 202, retry.text
         async with TestSessionLocal() as db:
-            assert await db.scalar(select(func.count(AuditAiCheck.id))) == 1
+            assert await db.scalar(select(func.count(AiCheckReservation.id))) == 1

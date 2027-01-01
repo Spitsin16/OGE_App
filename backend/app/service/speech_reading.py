@@ -1,5 +1,6 @@
 from asyncio import CancelledError
 from datetime import UTC, datetime
+
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,10 +17,13 @@ from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAttempt
 from backend.app.models.training import Training, TrainingItem
 from backend.app.schemas.speech import ReadingAnalysisResponse
-from backend.app.service.audit import AuditService
-from backend.app.service.audit_ai import (
-    release_audit_ai_check, reserve_audit_ai_check, settle_audit_ai_check, lock_audit_ai_reservation,
+from backend.app.service.access import AccessService
+from backend.app.service.ai_quota import (
+    lock_ai_reservation,
+    release_ai_check,
+    settle_ai_check,
 )
+from backend.app.service.audit import AuditService
 from backend.app.service.tasks import TaskService
 from backend.app.service.training_ai import (
     CANCELLED_MESSAGE,
@@ -127,16 +131,18 @@ class SpeechReadingService:
             raise InvalidTaskAnswersError("Reading task has no reference text")
         reference = reading_text(items[0].prompt)
         # Release the database transaction before waiting for a paid external request.
-        reservation_id = await reserve_audit_ai_check(self.db, user_id, "oral", 1)
+        reservation_id = await AccessService(self.db).reserve_ai_check(
+            user_id, "oral", 1, training_item_id=training_item_id
+        )
         try:
             operation_id = await speechkit.start_recognition(audio)
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
-            await release_audit_ai_check(self.db, reservation_id)
+            await release_ai_check(self.db, reservation_id)
             raise AICheckUnavailableError(
                 "Speech recognition is temporarily unavailable"
             ) from error
         except (Exception, CancelledError):
-            await release_audit_ai_check(self.db, reservation_id)
+            await release_ai_check(self.db, reservation_id)
             raise
         try:
             if training_item_id is not None:
@@ -148,22 +154,29 @@ class SpeechReadingService:
                 task_id=task_id,
                 exam_task_id=exam_task_id,
                 training_item_id=training_item_id,
-                audit_ai_check_id=reservation_id,
+                ai_check_id=reservation_id,
                 operation_id=operation_id,
                 reference_text=reference,
                 status="pending",
             )
-            await lock_audit_ai_reservation(self.db, reservation_id)
+            await lock_ai_reservation(self.db, reservation_id)
             self.db.add(job)
             await self.db.flush()
             result = self._response(job)
             await self.db.commit()
             return result
         except (Exception, CancelledError):
-            await release_audit_ai_check(self.db, reservation_id)
+            await release_ai_check(self.db, reservation_id)
             raise
 
     async def get_result(self, user_id: int, job_id: int) -> ReadingAnalysisResponse:
+        # A paid job can finish after the period expires. Keep the basic score.
+        response = await self._poll_result(user_id, job_id)
+        if (await AccessService(self.db).resolve(user_id)).features.ai_tasks:
+            return response
+        return response.model_copy(update={"transcript": None, "differences": None})
+
+    async def _poll_result(self, user_id: int, job_id: int) -> ReadingAnalysisResponse:
         job = await self.db.scalar(
             select(SpeechRecognitionJob).where(
                 SpeechRecognitionJob.id == job_id,
@@ -179,7 +192,7 @@ class SpeechReadingService:
         # Status polling can take time; don't retain an open database transaction.
         await self.db.rollback()
         try:
-            status, transcript = await speechkit.get_recognition(operation_id)
+            status, transcript = await speechkit.poll_recognition(operation_id)
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
             raise AICheckUnavailableError(
                 "Speech recognition is temporarily unavailable"
@@ -236,8 +249,8 @@ class SpeechReadingService:
                 job.transcript = transcript
                 job.differences = compare_reading(reference, transcript or "")
             job.scoring_finished_at = datetime.now(UTC)
-            await settle_audit_ai_check(
-                self.db, job.audit_ai_check_id, succeeded=job.status == "completed"
+            await settle_ai_check(
+                self.db, job.ai_check_id, succeeded=job.status == "completed"
             )
         result = self._response(job)
         await self.db.commit()

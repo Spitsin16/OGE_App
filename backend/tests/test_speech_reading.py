@@ -1,6 +1,6 @@
-from datetime import UTC, datetime
 import io
 import wave
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -10,12 +10,13 @@ from backend.app.exceptions.exception_classes import InvalidTaskAnswersError
 from backend.app.models.speech_recognition import SpeechRecognitionJob
 from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import TaskAttempt
+from backend.app.scoring.profile_repository import calculate_knowledge_profile
 from backend.app.utils.reading_analysis import (
     compare_reading,
     estimate_text_match_score,
     validate_reading_audio,
 )
-from backend.app.scoring.profile_repository import calculate_knowledge_profile
+from backend.tests.access_helpers import grant_premium
 from backend.tests.test_training import create_training, headers, register
 
 pytestmark = pytest.mark.anyio
@@ -110,6 +111,7 @@ async def test_reading_starts_then_returns_saved_preliminary_result(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-reading@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task_id, exam_id = await make_reading(db_session)
     calls = []
 
@@ -165,6 +167,7 @@ async def test_reading_starts_then_returns_saved_preliminary_result(
 
 async def test_pending_and_failed_recognition(client, db_session, monkeypatch):
     user = await register(client, "oral-pending@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task_id, exam_id = await make_reading(db_session)
 
     async def start(audio):
@@ -208,6 +211,7 @@ async def test_invalid_audio_and_provider_errors_are_not_saved(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-errors@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task_id, exam_id = await make_reading(db_session)
 
     async def fail(audio):
@@ -236,6 +240,7 @@ async def test_invalid_audio_and_provider_errors_are_not_saved(
 
 async def test_reading_rejects_other_users_training(client, db_session, monkeypatch):
     owner = await register(client, "oral-owner@example.com")
+    await grant_premium(db_session, owner["user"]["id"])
     other = await register(client, "oral-stranger@example.com")
     task_id, exam_id = await make_reading(db_session)
     training = (await create_training(client, owner, [exam_id])).json()
@@ -269,6 +274,7 @@ async def test_training_finished_while_audio_is_sent(client, db_session, monkeyp
     from backend.tests.conftest import TestSessionLocal
 
     user = await register(client, "oral-race@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task_id, exam_id = await make_reading(db_session)
     training = (await create_training(client, user, [exam_id])).json()
     started, release = asyncio.Event(), asyncio.Event()
@@ -305,6 +311,7 @@ async def test_reading_is_saved_and_counted_in_training(
     client, db_session, monkeypatch
 ):
     user = await register(client, "reading-training-result@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task_id, exam_id = await make_reading(db_session)
     training = (await create_training(client, user, [exam_id])).json()
     item_id = training["items"][0]["id"]

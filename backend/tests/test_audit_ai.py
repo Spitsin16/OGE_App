@@ -1,13 +1,16 @@
 import json
 from datetime import UTC, datetime, timedelta
+
 import pytest
 from sqlalchemy import select
-from backend.app.models.audit import Audit, AuditAiCheck, AuditItem
+
+from backend.app.models.ai_check import AiCheckReservation
+from backend.app.models.audit import Audit, AuditItem
 from backend.app.models.task_attempt import TaskAttempt
-from backend.tests.test_training import create_training, headers, register
 from backend.tests.test_letter_check import make_letter
-from backend.tests.test_speech_reading import make_reading, wav_bytes
 from backend.tests.test_oral_assessment import make_task
+from backend.tests.test_speech_reading import make_reading, wav_bytes
+from backend.tests.test_training import create_training, headers, register
 
 pytestmark = pytest.mark.anyio
 
@@ -85,7 +88,7 @@ async def test_blank_letter_does_not_consume_audit_check(client, db_session, mon
 
     await db_session.refresh(item)
     assert item.attempt_id is None
-    assert await db_session.scalar(select(AuditAiCheck.id)) is None
+    assert await db_session.scalar(select(AiCheckReservation.id)) is None
     assert await db_session.scalar(select(TaskAttempt.id)) is None
     assert calls == 0
 
@@ -265,23 +268,21 @@ async def test_audit_letter_quota_releases_on_failure_and_blocks_repeat(
 
 
 async def test_abandoned_audit_ai_reservation_can_be_reclaimed(db_session, client):
-    from backend.app.models.audit import AuditAiCheck
-    from backend.app.service.audit_ai import reserve_audit_ai_check
+    from backend.app.service.access import AccessService
 
     user = await register(client, "stale-audit-check@example.com")
     _, exam, _ = await make_letter(db_session)
     await audit_for(db_session, user, exam.id, "written", 35)
-    old_id = await reserve_audit_ai_check(db_session, user["user"]["id"], "written", 35)
-    check = await db_session.get(AuditAiCheck, old_id)
+    old_id = await AccessService(db_session).reserve_ai_check(user["user"]["id"], "written", 35)
+    check = await db_session.get(AiCheckReservation, old_id)
     check.created_at = datetime.now(UTC) - timedelta(minutes=16)
     await db_session.commit()
-    new_id = await reserve_audit_ai_check(db_session, user["user"]["id"], "written", 35)
+    new_id = await AccessService(db_session).reserve_ai_check(user["user"]["id"], "written", 35)
     assert new_id != old_id
-    assert await db_session.get(AuditAiCheck, old_id) is None
+    assert await db_session.get(AiCheckReservation, old_id) is None
 
 
 async def test_failed_reading_job_releases_audit_slot(client, db_session, monkeypatch):
-    from backend.app.models.audit import AuditAiCheck
 
     user = await register(client, "audit-reading-failure@example.com")
     task, exam = await make_reading(db_session)
@@ -316,7 +317,7 @@ async def test_failed_reading_job_releases_audit_slot(client, db_session, monkey
     await db_session.refresh(item)
     assert item.attempt_id is None
     assert await db_session.scalar(
-        select(AuditAiCheck).where(AuditAiCheck.audit_id == item.audit_id)
+        select(AiCheckReservation).where(AiCheckReservation.audit_id == item.audit_id)
     ) is None
 
     retried = await submit()

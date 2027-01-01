@@ -10,6 +10,7 @@ from backend.app.models.oral_assessment import OralAssessment
 from backend.app.models.task import ExamTask, Task, TaskItem, TaskMaterial
 from backend.app.models.task_attempt import TaskAttempt
 from backend.app.scoring.profile_repository import calculate_knowledge_profile
+from backend.tests.access_helpers import grant_premium
 from backend.tests.test_speech_reading import wav_bytes
 from backend.tests.test_training import headers, register
 
@@ -63,6 +64,7 @@ async def test_monologue_is_graded_and_k1_zero_overrides_other_scores(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-monologue-test@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 3)
 
     async def start(audio, audio_type="WAV"):
@@ -119,6 +121,7 @@ async def test_interview_uses_saved_questions_and_marks_skipped_answers_zero(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-interview-test@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 2)
     calls = []
 
@@ -218,6 +221,7 @@ async def test_bad_audio_and_empty_recognition_do_not_create_false_score(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-invalid-test@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 3)
     data = {"task_id": str(task), "exam_task_id": str(exam)}
     bad = await client.post(
@@ -257,6 +261,7 @@ async def test_invalid_ai_response_does_not_store_score(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-invalid-ai@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 3)
 
     async def start(audio, audio_type="WAV"):
@@ -294,6 +299,7 @@ async def test_single_word_answer_is_not_credited_when_model_scores_it_one(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-one-word@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 2)
     calls = []
 
@@ -343,6 +349,7 @@ async def test_missing_stored_interview_question_fails_before_speechkit(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-missing-question@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 2)
     question = await db_session.scalar(
         select(InterviewQuestion).where(
@@ -371,6 +378,7 @@ async def test_changed_question_from_ai_does_not_save_mismatched_score(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-changed-question@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 2)
 
     async def start(audio, audio_type="WAV"):
@@ -419,6 +427,7 @@ async def test_interview_refuses_questions_requiring_review(
     client, db_session, monkeypatch
 ):
     user = await register(client, "oral-review-required@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 2)
     question = await db_session.scalar(
         select(InterviewQuestion).where(
@@ -450,6 +459,7 @@ async def test_interview_retry_preserves_other_answers_and_training_result(
     from backend.tests.test_training import create_training
 
     user = await register(client, "oral-retry-training@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 2)
     training_response = await create_training(client, user, [exam])
     training = training_response.json()
@@ -570,6 +580,7 @@ async def test_interview_caches_finished_transcripts_and_handles_rate_limit(
     import httpx
 
     user = await register(client, "oral-rate-limit@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 2)
     calls = []
     started = []
@@ -638,6 +649,7 @@ async def test_monologue_result_is_saved_and_counted_in_training(
     from backend.tests.test_training import create_training
 
     user = await register(client, f"monologue-training-{uncertain}@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam = await make_task(db_session, 3)
     training = (await create_training(client, user, [exam])).json()
     item_id = training["items"][0]["id"]

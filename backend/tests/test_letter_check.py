@@ -5,8 +5,14 @@ import pytest
 from sqlalchemy import func, select
 
 from backend.app.models.task import ExamTask, Task, TaskItem
-from backend.app.models.task_attempt import ExamTaskResult, LetterEvaluation, TaskAttempt, TaskItemAnswer
+from backend.app.models.task_attempt import (
+    ExamTaskResult,
+    LetterEvaluation,
+    TaskAttempt,
+    TaskItemAnswer,
+)
 from backend.app.scoring.profile_repository import calculate_knowledge_profile
+from backend.tests.access_helpers import grant_premium
 from backend.tests.test_training import create_training, headers, register
 
 pytestmark = pytest.mark.anyio
@@ -28,6 +34,7 @@ async def make_letter(db):
 
 async def test_letter_saves_result_and_original_answer(client, db_session, monkeypatch):
     user = await register(client, "letter-free@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam, item = await make_letter(db_session)
     item_id = item.id
     seen = []
@@ -62,6 +69,7 @@ async def test_letter_saves_result_and_original_answer(client, db_session, monke
 
 async def test_short_letter_no_ai_but_saved(client, db_session, monkeypatch):
     user = await register(client, "letter-short@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam, _ = await make_letter(db_session)
     async def fail(*args):
         raise AssertionError("AI must not be called")
@@ -80,6 +88,7 @@ async def test_short_letter_no_ai_but_saved(client, db_session, monkeypatch):
 
 async def test_letter_in_training_and_duplicate(client, db_session, monkeypatch):
     user = await register(client, "letter-training@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam, _ = await make_letter(db_session)
     training = (await create_training(client, user, [exam.id])).json()
     item_id = training["items"][0]["id"]
@@ -105,6 +114,7 @@ async def test_letter_in_training_and_duplicate(client, db_session, monkeypatch)
 
 async def test_invalid_ai_response_is_not_saved(client, db_session, monkeypatch):
     user = await register(client, "letter-error@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam, _ = await make_letter(db_session)
     async def fake_ai(*args):
         return '{"k1": 5}'
@@ -118,6 +128,7 @@ async def test_invalid_ai_response_is_not_saved(client, db_session, monkeypatch)
 
 async def test_training_item_must_belong_to_user(client, db_session, monkeypatch):
     owner = await register(client, "letter-owner@example.com")
+    await grant_premium(db_session, owner["user"]["id"])
     stranger = await register(client, "letter-stranger@example.com")
     task, exam, _ = await make_letter(db_session)
     training = (await create_training(client, owner, [exam.id])).json()
@@ -135,6 +146,7 @@ async def test_training_item_must_belong_to_user(client, db_session, monkeypatch
 
 async def test_overlong_letter_sends_only_first_120_words(client, db_session, monkeypatch):
     user = await register(client, "letter-long@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam, _ = await make_letter(db_session)
     words = [f"word{i}" for i in range(140)]
     letter = " ".join(words)
@@ -161,6 +173,7 @@ async def test_training_finished_during_ai_request_is_not_saved(client, db_sessi
     from backend.tests.conftest import TestSessionLocal
 
     user = await register(client, "letter-finish-race@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task, exam, _ = await make_letter(db_session)
     task_id, exam_id, user_id = task.id, exam.id, user["user"]["id"]
     training = (await create_training(client, user, [exam_id])).json()
