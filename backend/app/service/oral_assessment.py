@@ -123,6 +123,7 @@ class OralAssessmentService:
         exam_task_id: int,
         answers: list[bytes],
         training_item_id: int | None = None,
+        active_seconds: int | None = None,
     ) -> OralAssessmentResponse:
         exam = await TaskService(self.db).get_exam_task_in_group(task_id, exam_task_id)
         task = await self.db.get(Task, task_id)
@@ -210,6 +211,7 @@ class OralAssessmentService:
                 task_id=task_id,
                 exam_task_id=exam_task_id,
                 training_item_id=training_item_id,
+                active_seconds=active_seconds,
                 ai_check_id=reservation_id,
                 exam_number=number,
                 task_text=task_text,
@@ -445,6 +447,7 @@ class OralAssessmentService:
                     user_id=user_id,
                     task_id=job.task_id,
                     training_item_id=job.training_item_id,
+                    active_seconds=job.active_seconds,
                     mode=AttemptMode.training
                     if job.training_item_id is not None
                     else AttemptMode.free_practice,

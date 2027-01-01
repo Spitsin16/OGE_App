@@ -36,6 +36,7 @@ class TaskAnswerService:
         training_item_id: int | None = None,
         audit_item_id: int | None = None,
         daily_plan_task_id: int | None = None,
+        active_seconds: int | None = None,
     ):
 
         # 1. Проверяем режим выполнения
@@ -215,6 +216,7 @@ class TaskAnswerService:
                 mode=attempt_mode,
                 training_item_id=training_item_id,
                 daily_plan_task_id=daily_plan_task_id,
+                active_seconds=active_seconds,
             )
 
             self.db.add(attempt)

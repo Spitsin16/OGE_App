@@ -31,6 +31,7 @@ async def check_letter(
         exam_task_id=data.exam_task_id,
         letter_text=data.letter_text,
         training_item_id=data.training_item_id,
+        active_seconds=data.active_seconds,
     )
 
 

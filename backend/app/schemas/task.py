@@ -1,5 +1,27 @@
-from pydantic import BaseModel
-from pydantic import ConfigDict
+from typing import Annotated
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+ActiveSeconds = Annotated[
+    int,
+    Field(
+        strict=True,
+        ge=1,
+        le=10800,
+        description="Active seconds for this exam number, excluding pauses and grading.",
+    ),
+]
+
+
+def _parse_form_seconds(value: object) -> object:
+    # Multipart fields arrive as text. Reject decimals such as "1.0".
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    return value
+
+
+FormActiveSeconds = Annotated[ActiveSeconds, BeforeValidator(_parse_form_seconds)]
+
 
 class TaskOptionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -69,3 +91,4 @@ class SubmitExamTaskRequest(BaseModel):
     training_item_id: int | None = None
     audit_item_id: int | None = None
     daily_plan_task_id: int | None = None
+    active_seconds: ActiveSeconds | None = None

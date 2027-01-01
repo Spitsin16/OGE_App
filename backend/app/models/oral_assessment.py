@@ -3,8 +3,10 @@ from datetime import datetime
 from sqlalchemy import (
     JSON,
     BigInteger,
+    CheckConstraint,
     DateTime,
     ForeignKey,
+    Integer,
     SmallInteger,
     String,
     Text,
@@ -17,6 +19,12 @@ from backend.app.database import Base
 
 class OralAssessment(Base):
     __tablename__ = "oral_assessments"
+    __table_args__ = (
+        CheckConstraint(
+            "active_seconds IS NULL OR active_seconds BETWEEN 1 AND 10800",
+            name="ck_oral_assessments_active_seconds",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     user_id: Mapped[int] = mapped_column(
@@ -41,6 +49,7 @@ class OralAssessment(Base):
         BigInteger, ForeignKey("training_items.id")
     )
     exam_number: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    active_seconds: Mapped[int | None] = mapped_column(Integer)
     task_text: Mapped[str] = mapped_column(Text, nullable=False)
     operation_ids: Mapped[list[str | None]] = mapped_column(JSON, nullable=False)
     reference_operation_id: Mapped[str | None] = mapped_column(String(128))
