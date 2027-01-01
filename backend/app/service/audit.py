@@ -1,19 +1,27 @@
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
-from datetime import datetime, UTC
 from collections import Counter
-from backend.app.models.audit import Audit, AuditItem, AuditSetItem
+from datetime import UTC, datetime
 from random import randint
-from backend.app.exceptions.exception_classes import AuditAlreadyExistError, AuditNotFoundError, InvalidTaskAnswersError, AuditConfigurationError
+
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from backend.app.models.task_attempt import TaskAttempt, ExamTaskResult, TaskItemAnswer
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.exceptions.exception_classes import (
+    AuditAlreadyExistError,
+    AuditConfigurationError,
+    AuditNotFoundError,
+    InvalidTaskAnswersError,
+)
+from backend.app.models.audit import Audit, AuditItem, AuditSetItem
 from backend.app.models.task import ExamTask, Task
+from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt, TaskItemAnswer
 from backend.app.service.audit_lifecycle import (
     INITIAL_PERIOD,
     advance_audit,
     complete_audit,
     count_completed_positions,
 )
+
 
 class AuditService:
     def __init__(self, db: AsyncSession):
@@ -91,7 +99,7 @@ class AuditService:
             if audit_item_id is not None:
                 raise InvalidTaskAnswersError("Audit is completed")
             return
-        if audit.status not in ("in_progress", "waiting_for_answer"):
+        if audit.status != "in_progress":
             if audit_item_id is not None:
                 raise InvalidTaskAnswersError("Audit is not in progress")
             return
@@ -154,7 +162,7 @@ class AuditService:
         remaining = await self.db.scalar(select(func.count(AuditItem.id)).where(
             AuditItem.audit_id == audit.id, AuditItem.attempt_id.is_(None)
         ))
-        if not remaining or audit.status == "waiting_for_answer":
+        if not remaining:
             complete_audit(audit, at=now)
 
     async def get_current_audit(self, user_id: int):

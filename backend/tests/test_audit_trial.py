@@ -8,6 +8,7 @@ from backend.app.models.audit import Audit, AuditAiCheck, AuditItem
 from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAttempt
 from backend.app.service.audit_ai import reserve_audit_ai_check
+from backend.app.service.audit_lifecycle import advance_audit
 from backend.tests.test_registration_audit import seed_audit_sets
 from backend.tests.test_training import headers, register
 
@@ -88,6 +89,21 @@ async def prepare_audit(client, db, *, age, completed):
     return user, audit, answer
 
 
+def test_zero_answers_close_trial_at_exactly_120_hours():
+    start = datetime(2026, 12, 1, 15, 30, tzinfo=UTC)
+    audit = Audit(
+        status="in_progress", started_at=start, ends_at=start + timedelta(hours=72)
+    )
+    deadline = start + timedelta(hours=120)
+
+    advance_audit(audit, 0, now=audit.ends_at)
+    assert audit.status == "in_progress" and audit.ends_at == deadline
+    advance_audit(audit, 0, now=deadline - timedelta(microseconds=1))
+    assert audit.status == "in_progress" and audit.completed_at is None
+    advance_audit(audit, 0, now=deadline)
+    assert audit.status == "completed" and audit.completed_at == deadline
+
+
 @pytest.mark.parametrize(
     ("completed", "days", "status"),
     [
@@ -141,12 +157,19 @@ async def test_trial_finishes_on_last_position_before_deadline(client, db_sessio
     assert audit.completed_at < audit.ends_at
 
 
-async def test_first_visit_after_day_five_does_not_restart_trial(client, db_session):
+@pytest.mark.parametrize("completed", [0, 21])
+async def test_first_visit_after_day_five_does_not_restart_trial(
+    client, db_session, completed
+):
     user, audit, _ = await prepare_audit(
-        client, db_session, age=timedelta(days=5, hours=2), completed=21
+        client, db_session, age=timedelta(days=5, hours=2), completed=completed
     )
     result = (await client.get("/audit/check_tasks", headers=headers(user))).json()
-    assert result["status"] == "completed" and result["completed_tasks"] == 21
+    assert result["status"] == "completed" and result["completed_tasks"] == completed
+    if not completed:
+        sections = result["summary"]["sections"]
+        assert sum(row["total_tasks"] for row in sections) == 72
+        assert all(row["graded_tasks"] == row["max_score"] == 0 for row in sections)
     await db_session.refresh(audit)
     assert audit.completed_at == audit.ends_at == audit.started_at + timedelta(days=5)
 
@@ -170,9 +193,10 @@ async def test_ai_quota_cannot_reset_on_trial_extension(client, db_session):
     assert await db_session.scalar(select(func.count(AuditAiCheck.id))) == 2
 
 
-async def test_ai_route_observes_completed_trial_at_day_three(client, db_session):
+@pytest.mark.parametrize(("days", "completed"), [(3, 22), (5, 0)])
+async def test_ai_route_observes_completed_trial(client, db_session, days, completed):
     user, audit, _ = await prepare_audit(
-        client, db_session, age=timedelta(days=3, hours=1), completed=22
+        client, db_session, age=timedelta(days=days, hours=1), completed=completed
     )
     assert (
         await reserve_audit_ai_check(db_session, user["user"]["id"], "written", 35)

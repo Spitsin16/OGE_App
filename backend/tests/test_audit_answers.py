@@ -7,7 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.models.audit import Audit, AuditItem
 from backend.app.models.task import ExamTask, Task, TaskItem
-from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAttempt, TaskItemAnswer
+from backend.app.models.task_attempt import (
+    AttemptMode,
+    ExamTaskResult,
+    TaskAttempt,
+    TaskItemAnswer,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -125,7 +130,7 @@ async def test_another_users_audit_item_cannot_be_submitted(client: AsyncClient,
 
 async def test_wrong_exam_task_does_not_count(client: AsyncClient, db_session: AsyncSession):
     user = await register(client, "audit-wrong-task@example.com")
-    first_task, first_exam, _ = await make_exam(db_session)
+    _, first_exam, _ = await make_exam(db_session)
     other_task, other_exam, other_question = await make_exam(db_session)
     other_exam.exam_number = 21
     other_question.exam_number = 21
@@ -140,7 +145,10 @@ async def test_wrong_exam_task_does_not_count(client: AsyncClient, db_session: A
     assert await counts(db_session) == (0, 0, 0)
 
 
-@pytest.mark.parametrize("status,expired", [("completed", False)])
+@pytest.mark.parametrize(
+    "status,expired",
+    [("completed", False), ("in_progress", True), ("waiting_for_answer", True)],
+)
 async def test_closed_or_expired_audit_rejects_answer(
     client: AsyncClient, db_session: AsyncSession, status: str, expired: bool
 ):
@@ -252,27 +260,37 @@ async def test_empty_audit_answer_does_not_count(client, db_session):
     assert item.attempt_id is None and await counts(db_session) == (0, 0, 0)
 
 
-async def test_audit_without_answers_accepts_first_after_day_five(client, db_session):
+async def test_first_free_answer_after_day_five_stays_outside_audit(client, db_session):
     user = await register(client, "audit-first-after-expiry@example.com")
     task, exam, question = await make_exam(db_session)
     audit, item = await make_audit_item(db_session, user["user"]["id"], exam, expired=True)
-    response = await client.post("/answer_task/answer", headers=headers(user), json=payload(task, exam, question, item.id))
+    response = await client.post("/answer_task/answer", headers=headers(user), json=payload(task, exam, question, None))
     assert response.status_code == 200, response.text
     await db_session.refresh(audit)
-    assert audit.status == "completed" and audit.completed_at is not None
-
-
-async def test_current_audit_waits_for_first_answer_after_day_five(client, db_session):
-    user = await register(client, "audit-waiting@example.com")
-    task, exam, question = await make_exam(db_session)
-    audit, item = await make_audit_item(db_session, user["user"]["id"], exam, expired=True)
-    response = await client.get("/audit/check_tasks", headers=headers(user))
-    assert response.status_code == 200 and response.json()["status"] == "waiting_for_answer"
-    assert response.json()["items"][0]["task_id"] == task.id
-    response = await client.post("/answer_task/answer", headers=headers(user), json=payload(task, exam, question, item.id))
-    assert response.status_code == 200, response.text
-    await db_session.refresh(audit)
+    await db_session.refresh(item)
     assert audit.status == "completed"
+    assert audit.completed_at == audit.started_at + timedelta(days=5)
+    assert item.attempt_id is None
+    assert await counts(db_session) == (1, 1, 1)
+    assert await db_session.scalar(select(TaskAttempt.mode)) == AttemptMode.free_practice
+
+
+async def test_legacy_waiting_audit_closes_once_without_an_answer(client, db_session):
+    user = await register(client, "audit-waiting@example.com")
+    task, exam, _ = await make_exam(db_session)
+    audit, _ = await make_audit_item(
+        db_session, user["user"]["id"], exam, status="waiting_for_answer", expired=True
+    )
+    for _ in range(2):
+        response = await client.get("/audit/check_tasks", headers=headers(user))
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "completed" and data["completed_tasks"] == 0
+        assert data["items"][0]["task_id"] == task.id
+        assert not data["items"][0]["is_completed"]
+        await db_session.refresh(audit)
+        assert audit.completed_at == audit.ends_at == audit.started_at + timedelta(days=5)
+    assert await counts(db_session) == (0, 0, 0)
 
 
 async def test_free_practice_of_other_number_fills_only_one_slot_of_same_type(client, db_session):

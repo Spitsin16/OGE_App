@@ -35,7 +35,5 @@ def advance_audit(audit: Audit, completed: int, *, now: datetime) -> None:
             audit.status = "in_progress"
             return
 
-    if completed:
-        complete_audit(audit, at=audit.ends_at)
-    else:
-        audit.status = "waiting_for_answer"
+    # Legacy waiting_for_answer rows keep the same five-day limit.
+    complete_audit(audit, at=audit.ends_at)
