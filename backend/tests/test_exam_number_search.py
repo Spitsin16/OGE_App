@@ -3,16 +3,21 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.models.task import ExamTask, Task, TaskItem
+from backend.tests.access_helpers import grant_premium
 
 pytestmark = pytest.mark.anyio
 
 
-async def authorization_headers(client: AsyncClient) -> dict[str, str]:
+async def authorization_headers(
+    client: AsyncClient, *, premium_db: AsyncSession | None = None,
+) -> dict[str, str]:
     response = await client.post(
         "/auth/register",
         json={"email": "exam-search@example.com", "password": "strong-password"},
     )
     assert response.status_code == 201
+    if premium_db is not None:
+        await grant_premium(premium_db, response.json()["user"]["id"])
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
@@ -76,7 +81,7 @@ async def test_search_returns_oral_number_without_written_number(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    headers = await authorization_headers(client)
+    headers = await authorization_headers(client, premium_db=db_session)
     oral = await create_exam_task(db_session, "oral", 2)
     await create_exam_task(db_session, "written", 2)
     await db_session.commit()
@@ -92,9 +97,9 @@ async def test_search_returns_oral_number_without_written_number(
     [("written", 1), ("written", 35), ("oral", 1), ("oral", 3)],
 )
 async def test_valid_number_without_variants_returns_empty_list(
-    client: AsyncClient, part: str, number: int,
+    client: AsyncClient, db_session: AsyncSession, part: str, number: int,
 ) -> None:
-    headers = await authorization_headers(client)
+    headers = await authorization_headers(client, premium_db=db_session)
     response = await client.get(f"/get_task/tasks_by_exam_number/{number}/{part}", headers=headers)
     assert response.status_code == 200
     assert response.json() == []

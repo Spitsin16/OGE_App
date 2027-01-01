@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt, TaskItemAnswer
 from backend.app.models.training import Training, TrainingItem
+from backend.tests.access_helpers import grant_premium
 
 pytestmark = pytest.mark.anyio
 
@@ -404,6 +405,7 @@ async def test_empty_training_progress_and_result_for_unanswered_matching(client
 ])
 async def test_unsupported_ai_task_does_not_get_fake_score(client, db_session, part, task_type, number):
     user = await register(client, "unsupported-training@example.com")
+    await grant_premium(db_session, user["user"]["id"])
     task = Task(exam_part=part, task_type=task_type, instruction="Test")
     db_session.add(task)
     await db_session.flush()

@@ -1,11 +1,13 @@
-
-
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.service.tasks import TaskService
-from backend.app.models.task import Task, TaskItem
+from backend.app.exceptions.exception_classes import (
+    InvalidTaskAnswersError,
+    TrainingAlreadyCompletedError,
+    TrainingItemAlreadyAnsweredError,
+)
 from backend.app.models.daily_plan import DailyPlan, DailyPlanStep, DailyPlanTask
+from backend.app.models.task import Task, TaskItem
 from backend.app.models.task_attempt import (
     AttemptMode,
     ExamTaskResult,
@@ -13,17 +15,12 @@ from backend.app.models.task_attempt import (
     TaskItemAnswer,
 )
 from backend.app.models.training import Training, TrainingItem
+from backend.app.service.access import AccessService
 from backend.app.service.audit import AuditService
-
-from backend.app.exceptions.exception_classes import (
-    InvalidTaskAnswersError,
-    TrainingAlreadyCompletedError,
-    TrainingItemAlreadyAnsweredError,
-)
-
-from backend.app.utils.task_type import auto_check_task_types
-from backend.app.utils.max_score import get_max_score
+from backend.app.service.tasks import TaskService
 from backend.app.utils.answer_normalization import normalize_answer
+from backend.app.utils.max_score import get_max_score
+from backend.app.utils.task_type import auto_check_task_types
 
 
 class TaskAnswerService:
@@ -43,13 +40,17 @@ class TaskAnswerService:
 
         # 1. Проверяем режим выполнения
 
+        if daily_plan_task_id is not None:
+            await AccessService(self.db).require_daily_plan(user_id, lock=True)
+            if training_item_id is not None or audit_item_id is not None:
+                raise InvalidTaskAnswersError(
+                    "Cannot use a daily plan with training or audit IDs"
+                )
+
         if training_item_id is not None and audit_item_id is not None:
             raise InvalidTaskAnswersError(
                 "Cannot use training and audit simultaneously"
             )
-
-        if daily_plan_task_id is not None and (training_item_id is not None or audit_item_id is not None):
-            raise InvalidTaskAnswersError("Cannot use a daily plan with training or audit IDs")
 
         service = TaskService(self.db)
 
@@ -100,7 +101,11 @@ class TaskAnswerService:
         if task is None:
             raise InvalidTaskAnswersError("Task not found")
 
-        if task.exam_part != "written" or task.task_type not in auto_check_task_types:
+        if (
+            task.exam_part != "written"
+            or task.task_type not in auto_check_task_types
+            or not 1 <= exam_task.exam_number <= 34
+        ):
             raise InvalidTaskAnswersError(
                 "Automatic check is unavailable for this task"
             )
@@ -150,6 +155,7 @@ class TaskAnswerService:
                     "task_item_id": item.id,
                     "is_correct": None,
                     "score": 0,
+                    "correct_answers": [],
                 })
                 continue
 
@@ -167,6 +173,7 @@ class TaskAnswerService:
                 "task_item_id": item.id,
                 "is_correct": is_correct,
                 "score": 1 if is_correct else 0,
+                "correct_answers": item.correct_answers,
             })
 
         total_score = sum(

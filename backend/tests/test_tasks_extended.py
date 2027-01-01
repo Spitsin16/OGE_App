@@ -3,17 +3,10 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.models.task import Task, TaskItem, TaskMaterial, TaskOption
+from backend.tests.access_helpers import grant_premium
+from backend.tests.test_training import headers, register
 
 pytestmark = pytest.mark.anyio
-
-
-async def auth_headers(client: AsyncClient) -> dict[str, str]:
-    response = await client.post(
-        "/auth/register",
-        json={"email": "task-coverage@example.com", "password": "strong-password"},
-    )
-    assert response.status_code == 201
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
 @pytest.mark.parametrize(
@@ -41,7 +34,9 @@ async def test_task_response_for_each_type(
     option_count: int,
     material_type: str | None,
 ) -> None:
-    headers = await auth_headers(client)
+    user = await register(client, "task-coverage@example.com")
+    if exam_part == "oral" or task_type == "writing_35":
+        await grant_premium(db_session, user["user"]["id"])
     task = Task(task_type=task_type, exam_part=exam_part, instruction="Instruction")
     db_session.add(task)
     await db_session.flush()
@@ -70,7 +65,7 @@ async def test_task_response_for_each_type(
     db_session.add(TaskItem(task_id=other_task.id, exam_number=1, position=1, prompt="Other task"))
     await db_session.commit()
 
-    response = await client.get(f"/get_task/tasks/{task.id}", headers=headers)
+    response = await client.get(f"/get_task/tasks/{task.id}", headers=headers(user))
     assert response.status_code == 200
     body = response.json()
     assert body["task_type"] == task_type

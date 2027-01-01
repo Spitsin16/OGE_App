@@ -426,6 +426,22 @@ async def test_audit_and_paid_reservations_cannot_duplicate_one_training_item(
     assert (await access(client, user))["ai_checks"]["letter"]["remaining"] == 14
 
 
+async def test_bank_request_commits_expired_audit_even_when_access_denied(
+    client, db_session
+):
+    user, audit, _ = await prepare_audit(
+        client, db_session, age=timedelta(days=6), completed=0
+    )
+    audit_id = audit.id
+    response = await client.get(
+        "/get_task/tasks_by_exam_number/35/written", headers=headers(user)
+    )
+    assert response.status_code == 403
+    sessions = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    async with sessions() as other:
+        assert (await other.get(Audit, audit_id)).status == "completed"
+
+
 async def test_old_audit_credit_prevents_second_charge_without_reservation(
     client, db_session
 ):
