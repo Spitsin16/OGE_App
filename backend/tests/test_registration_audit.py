@@ -18,11 +18,9 @@ async def seed_audit_sets(db):
     for number in range(1, 4):
         db.add(AuditSet(id=number, name=f"Set {number}"))
     await db.flush()
-    position = 0
     specs = [("written", number) for number in range(1, 35) for _ in range(2)]
     specs += [("written", 35)] + [("oral", number) for number in range(1, 4)]
-    for part, exam_number in specs:
-        position += 1
+    for position, (part, exam_number) in enumerate(specs, start=1):
         task = Task(exam_part=part, task_type="test", instruction="test")
         db.add(task)
         await db.flush()
@@ -251,15 +249,16 @@ async def test_registered_audit_finishes_with_only_graded_points(client, db_sess
     question = TaskItem(task_id=task.id, exam_task_id=item["exam_task_id"], exam_number=20,
                         position=1, prompt="She ... yesterday.", correct_answers=["went"])
     db_session.add(question)
-    audit = await db_session.get(Audit, current["audit_id"])
-    audit.ends_at = datetime.now(UTC) - timedelta(minutes=1)
     await db_session.commit()
-    assert (await client.get("/audit/check_tasks", headers=headers)).json()["status"] == "waiting_for_answer"
     answer = await client.post("/answer_task/answer", headers=headers, json={
         "task_id": task.id, "exam_task_id": item["exam_task_id"],
         "answers": [{"task_item_id": question.id, "answer": "went"}],
     })
     assert answer.status_code == 200, answer.text
+    audit = await db_session.get(Audit, current["audit_id"])
+    audit.started_at = datetime.now(UTC) - timedelta(days=6)
+    audit.ends_at = audit.started_at + timedelta(days=3)
+    await db_session.commit()
     result = (await client.get("/audit/check_tasks", headers=headers)).json()
     assert result["status"] == "completed" and result["completed_tasks"] == 1
     sections = result["summary"]["sections"]

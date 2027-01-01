@@ -75,7 +75,7 @@ def test_old_observation_not_enough_for_fresh_diagnosis():
     assert s.performance == 0
     assert s.distinct_groups == 0
     assert not s.diagnostic_ready
-    assert s.signal == DiagnosticSignal.COLLECT_EVIDENCE
+    assert s.signal == DiagnosticSignal.REFRESH_EVIDENCE
 
 
 def test_first_four_correct_then_later_errors_not_ignored():

@@ -1,15 +1,21 @@
 """Read-only, internal bridge from committed PostgreSQL results to scoring."""
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import groupby
 
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.models.audit import Audit, AuditItem
 from backend.app.models.task import ExamTask, Task, TaskContentSource, TaskItem
 from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt, TaskItemAnswer
 
 from .calculator import KnowledgeProfile, calculate_profile
-from .closed_adapter import CLOSED_TASK_TYPES, InvalidClosedEvidence, closed_attempt_evidence
+from .closed_adapter import (
+    CLOSED_TASK_TYPES,
+    InvalidClosedEvidence,
+    closed_attempt_evidence,
+)
 from .config import DEFAULT_CONFIG, ScoringConfig
 from .evidence import AttemptEvidence, utc
 
@@ -70,10 +76,53 @@ async def load_closed_evidence(
     return tuple(evidence)
 
 
+async def load_completed_audit(
+    db: AsyncSession, user_id: int, *, as_of: datetime,
+) -> tuple[datetime | None, frozenset[int]]:
+    """Audit membership is the actual linked attempt, not its source mode.
+
+    The AI quota is not evidence that an attempt fulfilled an audit item.
+    Only a completed audit visible at as_of is a baseline.
+    """
+    rows = (await db.execute(
+        select(Audit.completed_at, AuditItem.attempt_id)
+        .outerjoin(AuditItem, AuditItem.audit_id == Audit.id)
+        .where(Audit.user_id == user_id, Audit.status == "completed", Audit.completed_at <= utc(as_of))
+        .execution_options(autoflush=False)
+    )).all()
+    if not rows:
+        return None, frozenset()
+    return rows[0][0], frozenset(attempt_id for _, attempt_id in rows if attempt_id is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedHistory:
+    evidence: tuple[AttemptEvidence, ...]
+    audit_completed_at: datetime | None
+    audit_attempt_ids: frozenset[int]
+
+
+async def load_closed_history(
+    db: AsyncSession, user_id: int, *, as_of: datetime,
+) -> ClosedHistory:
+    """Share the same audit baseline between both profiles and the daily plan."""
+    evidence = await load_closed_evidence(db, user_id, as_of=as_of)
+    completed_at, audit_ids = await load_completed_audit(db, user_id, as_of=as_of)
+    if completed_at is not None:
+        evidence = tuple(
+            replace(ev, audit_observation=ev.attempt_id in audit_ids)
+            for ev in evidence
+        )
+    return ClosedHistory(evidence, completed_at, audit_ids)
+
+
 async def calculate_closed_profile(
     db: AsyncSession, user_id: int, *, as_of: datetime,
     config: ScoringConfig = DEFAULT_CONFIG,
 ) -> KnowledgeProfile:
     """Internal preview only: writing and speaking are intentionally unassessed."""
-    evidence = await load_closed_evidence(db, user_id, as_of=as_of)
-    return calculate_profile(user_id, evidence, as_of=as_of, config=config)
+    history = await load_closed_history(db, user_id, as_of=as_of)
+    return calculate_profile(
+        user_id, history.evidence, as_of=as_of, config=config,
+        audit_completed_at=history.audit_completed_at,
+    )

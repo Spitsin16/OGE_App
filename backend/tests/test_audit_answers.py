@@ -7,7 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.models.audit import Audit, AuditItem
 from backend.app.models.task import ExamTask, Task, TaskItem
-from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAttempt, TaskItemAnswer
+from backend.app.models.task_attempt import (
+    AttemptMode,
+    ExamTaskResult,
+    TaskAttempt,
+    TaskItemAnswer,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -25,19 +30,19 @@ def headers(user: dict) -> dict[str, str]:
     return {"Authorization": f"Bearer {user['access_token']}"}
 
 
-async def make_exam(db: AsyncSession):
-    task = Task(exam_part="written", task_type="grammar_20_28", instruction="Fill in the gap")
+async def make_exam(db: AsyncSession, number=20, task_type="grammar_20_28"):
+    task = Task(exam_part="written", task_type=task_type, instruction="Fill in the gap")
     db.add(task)
     await db.flush()
 
-    exam = ExamTask(task_id=task.id, exam_number=20)
+    exam = ExamTask(task_id=task.id, exam_number=number)
     db.add(exam)
     await db.flush()
 
     question = TaskItem(
         task_id=task.id,
         exam_task_id=exam.id,
-        exam_number=20,
+        exam_number=number,
         position=1,
         prompt="She ... to school yesterday.",
         correct_answers=["went"],
@@ -60,8 +65,8 @@ async def make_audit_item(
         user_id=user_id,
         set_number=1,
         status=status,
-        started_at=now - timedelta(days=4) if expired else now,
-        ends_at=now - timedelta(minutes=1) if expired else now + timedelta(days=3),
+        started_at=now - timedelta(days=6) if expired else now,
+        ends_at=now - timedelta(days=3) if expired else now + timedelta(days=3),
     )
     db.add(audit)
     await db.flush()
@@ -69,7 +74,7 @@ async def make_audit_item(
     audit_item = AuditItem(
         audit_id=audit.id,
         exam_part="written",
-        exam_number=20,
+        exam_number=exam.exam_number,
         suggested_exam_task_id=exam.id,
     )
     db.add(audit_item)
@@ -125,7 +130,7 @@ async def test_another_users_audit_item_cannot_be_submitted(client: AsyncClient,
 
 async def test_wrong_exam_task_does_not_count(client: AsyncClient, db_session: AsyncSession):
     user = await register(client, "audit-wrong-task@example.com")
-    first_task, first_exam, _ = await make_exam(db_session)
+    _, first_exam, _ = await make_exam(db_session)
     other_task, other_exam, other_question = await make_exam(db_session)
     other_exam.exam_number = 21
     other_question.exam_number = 21
@@ -140,7 +145,10 @@ async def test_wrong_exam_task_does_not_count(client: AsyncClient, db_session: A
     assert await counts(db_session) == (0, 0, 0)
 
 
-@pytest.mark.parametrize("status,expired", [("completed", False)])
+@pytest.mark.parametrize(
+    "status,expired",
+    [("completed", False), ("in_progress", True), ("waiting_for_answer", True)],
+)
 async def test_closed_or_expired_audit_rejects_answer(
     client: AsyncClient, db_session: AsyncSession, status: str, expired: bool
 ):
@@ -205,21 +213,39 @@ async def test_commit_failure_rolls_back_audit_link_and_attempt(
     assert audit_item.attempt_id is None
 
 
-async def test_free_practice_counts_other_task_of_same_number(client, db_session):
+async def test_free_practice_prefers_same_number_within_task_type(client, db_session):
     user = await register(client, "audit-alternative@example.com")
+    _, fallback, _ = await make_exam(db_session, number=21)
     _, suggested, _ = await make_exam(db_session)
     task, exam, question = await make_exam(db_session)
-    audit, item = await make_audit_item(db_session, user["user"]["id"], suggested)
-    # Keep one more slot open, so the first answer does not complete the entire audit.
-    extra = AuditItem(audit_id=audit.id, exam_part="written", exam_number=21, suggested_exam_task_id=exam.id)
-    db_session.add(extra)
+    audit, first = await make_audit_item(db_session, user["user"]["id"], fallback)
+    matching_number = AuditItem(
+        audit_id=audit.id, exam_part="written", exam_number=20, suggested_exam_task_id=suggested.id
+    )
+    db_session.add(matching_number)
     await db_session.commit()
+
+    response = await client.post("/answer_task/answer", headers=headers(user), json=payload(task, exam, question, None))
+    assert response.status_code == 200, response.text
+    await db_session.refresh(first)
+    await db_session.refresh(matching_number)
+    assert first.attempt_id is None
+    assert matching_number.attempt_id is not None
+    attempt = await db_session.get(TaskAttempt, matching_number.attempt_id)
+    assert attempt.mode == AttemptMode.free_practice
+
+
+async def test_free_practice_of_different_task_type_leaves_audit_slot_open(client, db_session):
+    user = await register(client, "audit-other-type@example.com")
+    _, suggested, _ = await make_exam(db_session)
+    task, exam, question = await make_exam(db_session, number=29, task_type="word_formation_29_34")
+    _, item = await make_audit_item(db_session, user["user"]["id"], suggested)
+
     response = await client.post("/answer_task/answer", headers=headers(user), json=payload(task, exam, question, None))
     assert response.status_code == 200, response.text
     await db_session.refresh(item)
-    assert item.attempt_id is not None
-    attempt = await db_session.get(TaskAttempt, item.attempt_id)
-    assert attempt.mode == AttemptMode.free_practice
+    assert item.attempt_id is None
+    assert await counts(db_session) == (1, 1, 1)
 
 
 async def test_empty_audit_answer_does_not_count(client, db_session):
@@ -234,43 +260,62 @@ async def test_empty_audit_answer_does_not_count(client, db_session):
     assert item.attempt_id is None and await counts(db_session) == (0, 0, 0)
 
 
-async def test_expired_audit_with_no_answers_accepts_first(client, db_session):
+async def test_first_free_answer_after_day_five_stays_outside_audit(client, db_session):
     user = await register(client, "audit-first-after-expiry@example.com")
     task, exam, question = await make_exam(db_session)
     audit, item = await make_audit_item(db_session, user["user"]["id"], exam, expired=True)
-    response = await client.post("/answer_task/answer", headers=headers(user), json=payload(task, exam, question, item.id))
+    response = await client.post("/answer_task/answer", headers=headers(user), json=payload(task, exam, question, None))
     assert response.status_code == 200, response.text
     await db_session.refresh(audit)
-    assert audit.status == "completed" and audit.completed_at is not None
-
-
-async def test_current_audit_waits_for_first_answer_after_deadline(client, db_session):
-    user = await register(client, "audit-waiting@example.com")
-    task, exam, question = await make_exam(db_session)
-    audit, item = await make_audit_item(db_session, user["user"]["id"], exam, expired=True)
-    response = await client.get("/audit/check_tasks", headers=headers(user))
-    assert response.status_code == 200 and response.json()["status"] == "waiting_for_answer"
-    assert response.json()["items"][0]["task_id"] == task.id
-    response = await client.post("/answer_task/answer", headers=headers(user), json=payload(task, exam, question, item.id))
-    assert response.status_code == 200, response.text
-    await db_session.refresh(audit)
+    await db_session.refresh(item)
     assert audit.status == "completed"
+    assert audit.completed_at == audit.started_at + timedelta(days=5)
+    assert item.attempt_id is None
+    assert await counts(db_session) == (1, 1, 1)
+    assert await db_session.scalar(select(TaskAttempt.mode)) == AttemptMode.free_practice
 
 
-async def test_repeated_same_exam_does_not_fill_second_slot(client, db_session):
+async def test_legacy_waiting_audit_closes_once_without_an_answer(client, db_session):
+    user = await register(client, "audit-waiting@example.com")
+    task, exam, _ = await make_exam(db_session)
+    audit, _ = await make_audit_item(
+        db_session, user["user"]["id"], exam, status="waiting_for_answer", expired=True
+    )
+    for _ in range(2):
+        response = await client.get("/audit/check_tasks", headers=headers(user))
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "completed" and data["completed_tasks"] == 0
+        assert data["items"][0]["task_id"] == task.id
+        assert not data["items"][0]["is_completed"]
+        await db_session.refresh(audit)
+        assert audit.completed_at == audit.ends_at == audit.started_at + timedelta(days=5)
+    assert await counts(db_session) == (0, 0, 0)
+
+
+async def test_free_practice_of_other_number_fills_only_one_slot_of_same_type(client, db_session):
     user = await register(client, "audit-repeat-exam@example.com")
-    task, exam, question = await make_exam(db_session)
-    _, alternative, _ = await make_exam(db_session)
-    audit, first = await make_audit_item(db_session, user["user"]["id"], exam)
-    second = AuditItem(audit_id=audit.id, exam_part="written", exam_number=20, suggested_exam_task_id=alternative.id)
+    task, exam, question = await make_exam(db_session, number=24)
+    _, suggested, _ = await make_exam(db_session, number=23)
+    _, alternative, _ = await make_exam(db_session, number=22)
+    audit, first = await make_audit_item(db_session, user["user"]["id"], suggested)
+    second = AuditItem(
+        audit_id=audit.id, exam_part="written", exam_number=22, suggested_exam_task_id=alternative.id
+    )
     db_session.add(second)
     await db_session.commit()
+
     body = payload(task, exam, question, None)
-    assert (await client.post("/answer_task/answer", headers=headers(user), json=body)).status_code == 200
-    assert (await client.post("/answer_task/answer", headers=headers(user), json=body)).status_code == 200
+    response = await client.post("/answer_task/answer", headers=headers(user), json=body)
+    assert response.status_code == 200, response.text
     await db_session.refresh(first)
     await db_session.refresh(second)
     assert first.attempt_id is not None and second.attempt_id is None
+
+    retry = await client.post("/answer_task/answer", headers=headers(user), json=body)
+    assert retry.status_code == 200, retry.text
+    await db_session.refresh(second)
+    assert second.attempt_id is None
 
 
 async def test_wrong_answer_counts_in_audit(client, db_session):
@@ -305,10 +350,10 @@ async def test_blank_free_practice_does_not_block_first_audit_answer(client, db_
     assert item.attempt_id is not None
 
 
-async def test_training_answer_fills_audit_slot(client, db_session):
+async def test_training_answer_for_other_number_fills_audit_slot_of_same_type(client, db_session):
     user = await register(client, "audit-training-answer@example.com")
     _, suggested, _ = await make_exam(db_session)
-    task, exam, question = await make_exam(db_session)
+    task, exam, question = await make_exam(db_session, number=24)
     audit, item = await make_audit_item(db_session, user["user"]["id"], suggested)
 
     created = await client.post(

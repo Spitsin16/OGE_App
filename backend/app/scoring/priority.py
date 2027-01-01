@@ -1,5 +1,6 @@
-"""Diagnostic labels only. No scheduling, forecast, task selection, or prioritization algorithm."""
+"""Diagnostic actions, not a task scheduler or a calibrated risk prediction."""
 from enum import StrEnum
+
 
 class MasteryStatus(StrEnum):
     UNASSESSED = "unassessed"
@@ -7,18 +8,13 @@ class MasteryStatus(StrEnum):
     DEVELOPING = "developing"
     CONFIRMED = "confirmed"
 
+
 class DiagnosticSignal(StrEnum):
     COLLECT_EVIDENCE = "collect_evidence"
     IMPROVE_SKILL = "improve_skill"
+    CONSOLIDATE_SKILL = "consolidate_skill"
+    REFRESH_EVIDENCE = "refresh_evidence"
+    VALIDATE_SKILL = "validate_skill"
+    RECOVER_SKILL = "recover_skill"
+    VERIFY_PROGRESS = "verify_progress"
     MAINTAIN = "maintain"
-
-
-def diagnostic_signal(performance: float | None, status: MasteryStatus,
-                      accuracy_target: float, *, ready: bool = False,
-                      balanced_performance: float | None = None) -> DiagnosticSignal:
-    if status is MasteryStatus.CONFIRMED:
-        return DiagnosticSignal.MAINTAIN
-    if (ready and performance is not None and balanced_performance is not None
-            and performance < accuracy_target and balanced_performance < accuracy_target):
-        return DiagnosticSignal.IMPROVE_SKILL
-    return DiagnosticSignal.COLLECT_EVIDENCE

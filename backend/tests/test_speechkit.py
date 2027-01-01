@@ -2,10 +2,17 @@ import json
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from backend.app.utils import speechkit
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture(autouse=True)
+def speechkit_settings(monkeypatch):
+    monkeypatch.setattr(speechkit.settings, "yandex_api_key", SecretStr("mock-api-key"))
+    monkeypatch.setattr(speechkit.settings, "yandex_folder_id", "mock-folder")
 
 
 async def test_speechkit_request_and_multiline_recognition(monkeypatch):

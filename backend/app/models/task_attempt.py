@@ -23,6 +23,7 @@ class TaskAttempt(Base):
         "training_item_id",
         name="uq_task_attempts_training_item_id",
     ),
+    UniqueConstraint("daily_plan_task_id", name="uq_task_attempts_daily_plan_task"),
 )
 
     id: Mapped[int] = mapped_column(
@@ -56,6 +57,11 @@ class TaskAttempt(Base):
     BigInteger,
     ForeignKey("training_items.id"),
     nullable=True,
+    )
+
+    daily_plan_task_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("daily_plan_tasks.id", ondelete="SET NULL", use_alter=True, name="fk_task_attempts_daily_plan_task"),
     )
 
     created_at: Mapped[datetime] = mapped_column(

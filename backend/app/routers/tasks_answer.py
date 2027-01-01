@@ -11,4 +11,12 @@ router = APIRouter(prefix="/answer_task",tags=["answer_task"])
 async def answer_task(data: SubmitExamTaskRequest, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     service = TaskAnswerService(db)
 
-    return await service.answer_task(data.task_id, data.exam_task_id, data.answers,current_user.id,data.training_item_id, data.audit_item_id)
+    return await service.answer_task(
+        data.task_id,
+        data.exam_task_id,
+        data.answers,
+        current_user.id,
+        training_item_id=data.training_item_id,
+        audit_item_id=data.audit_item_id,
+        daily_plan_task_id=data.daily_plan_task_id,
+    )

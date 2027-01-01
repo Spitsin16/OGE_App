@@ -510,13 +510,13 @@ class RegressionEdgeCases(unittest.TestCase):
         self.assertEqual(rendered["skills"][SKILL]["performance"],100)
         self.assertTrue(rendered["skills"][SKILL]["sufficient_evidence"])
 
-    def test_old_error_tags_do_not_remain_active(self):
+    def test_old_recurring_error_remains_until_targeted_retest(self):
         rows=distributed()
         rows += [event(101, age=40,error_tags=("tense",)),event(102,age=41,error_tags=("tense",))]
         s=calc(rows)
         self.assertEqual(dict(s.error_counts)["tense"],2)
-        self.assertFalse(s.repeated_errors)
-        self.assertEqual(s.mastery_status,MasteryStatus.CONFIRMED)
+        self.assertEqual(s.repeated_errors,("tense",))
+        self.assertNotEqual(s.mastery_status,MasteryStatus.CONFIRMED)
 
     def test_late_revision_tied_to_original_study_day(self):
         a=event(1,age=8,task_type="writing_35",status=Status.PENDING,criteria=())

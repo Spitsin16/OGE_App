@@ -66,3 +66,15 @@ class AuditConfigurationError(AppError):
 
 class AuditAiCheckLimitError(AppError):
     status_code = 409
+
+
+class DailyPlanNotFoundError(AppError):
+    status_code = 404
+
+
+class DailyPlanConflictError(AppError):
+    status_code = 409
+
+
+class InvalidDailyPlanError(AppError):
+    status_code = 422

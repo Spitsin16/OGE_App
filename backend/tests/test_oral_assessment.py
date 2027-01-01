@@ -1,9 +1,10 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 
+from backend.app.models.audit import Audit, AuditItem
 from backend.app.models.interview_question import InterviewQuestion
 from backend.app.models.oral_assessment import OralAssessment
 from backend.app.models.task import ExamTask, Task, TaskItem, TaskMaterial
@@ -192,6 +193,25 @@ async def test_interview_uses_saved_questions_and_marks_skipped_answers_zero(
         db_session, other["user"]["id"], as_of=datetime.now(UTC)
     )
     assert other_profile.by_skill["speaking_2"].evidence_count == 0
+
+    # The oral job has its own synthetic scoring ID; membership comes from
+    # the real TaskAttempt linked by AuditItem, not mode or quota.
+    job = await db_session.get(OralAssessment, response.json()["id"])
+    completed = job.scoring_finished_at - timedelta(microseconds=1)
+    audit = Audit(user_id=user["user"]["id"], set_number=1, status="completed",
+                  started_at=job.created_at, ends_at=completed, completed_at=completed)
+    db_session.add(audit)
+    await db_session.flush()
+    db_session.add(AuditItem(audit_id=audit.id, exam_part="oral", exam_number=2,
+                              suggested_exam_task_id=exam, attempt_id=attempt.id))
+    await db_session.commit()
+    audit_profile = await calculate_knowledge_profile(db_session, user["user"]["id"], as_of=datetime.now(UTC))
+    assert audit_profile.audit_completed_at == completed
+    audit_skill = audit_profile.by_skill["speaking_2"]
+    assert audit_skill.baseline_kind == "completed_audit"
+    assert audit_skill.baseline_performance == 100
+    assert audit_skill.baseline_effective_tasks == pytest.approx(1/6, abs=1e-6)
+    assert not audit_skill.baseline_ready  # one position is not a diagnosis
 
 
 async def test_bad_audio_and_empty_recognition_do_not_create_false_score(
