@@ -58,7 +58,10 @@ async def test_single_answer_scores_and_persists(client: AsyncClient, db_session
     assert response.status_code == 200
     body = response.json()
     assert (body["total_score"], body["max_score"]) == (expected, 1)
-    assert body["answers"] == [{"task_item_id": items[0].id, "is_correct": bool(expected), "score": expected}]
+    assert body["answers"] == [{
+        "task_item_id": items[0].id, "is_correct": bool(expected),
+        "score": expected, "correct_answers": keys[0],
+    }]
     attempt = await db_session.scalar(select(TaskAttempt))
     result = await db_session.scalar(select(ExamTaskResult))
     saved = await db_session.scalar(select(TaskItemAnswer))
@@ -85,6 +88,9 @@ async def test_matching_scores_each_item_in_any_input_order_and_saves_skips(clie
     assert results[items[1].id]["is_correct"] is False
     assert results[items[2].id]["is_correct"] is None
     assert results[items[3].id]["is_correct"] is None
+    assert results[items[1].id]["correct_answers"] == ["2"]
+    assert results[items[2].id]["correct_answers"] == []
+    assert results[items[3].id]["correct_answers"] == []
     saved = (await db_session.scalars(select(TaskItemAnswer))).all()
     saved_by_id = {row.task_item_id: row for row in saved}
     assert len(saved_by_id) == size

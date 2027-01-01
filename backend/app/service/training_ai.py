@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.models.oral_assessment import OralAssessment
 from backend.app.models.speech_recognition import SpeechRecognitionJob
 from backend.app.models.training import Training, TrainingItem
-from backend.app.service.audit_ai import settle_audit_ai_check
+from backend.app.service.ai_quota import settle_ai_check
 
 CANCELLED_MESSAGE = (
     "Тренировка завершена. Проверку можно запустить заново вне тренировки."
@@ -33,8 +33,8 @@ async def cancel_assessment(
     job.scoring_finished_at = datetime.now(UTC)
     if isinstance(job, OralAssessment):
         job.evaluation = None
-    await settle_audit_ai_check(db, job.audit_ai_check_id, succeeded=False)
-    job.audit_ai_check_id = None
+    await settle_ai_check(db, job.ai_check_id, succeeded=False)
+    job.ai_check_id = None
 
 
 async def cancel_training_assessments(db: AsyncSession, training_id: int) -> None:

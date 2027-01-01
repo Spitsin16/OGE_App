@@ -1,5 +1,6 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import func, select
@@ -14,6 +15,7 @@ from backend.app.service import daily_schedule
 from backend.app.service.daily_plan import DailyPlanService
 from backend.app.service.daily_schedule import DailyScheduleService
 from backend.app.service.tasks_answer import TaskAnswerService
+from backend.tests.access_helpers import grant_premium
 from backend.tests.conftest import TestSessionLocal
 from backend.tests.test_daily_plan import add_group, lesson, publish_catalog
 from backend.tests.test_registration_audit import seed_audit_sets
@@ -22,15 +24,15 @@ from backend.tests.test_training import headers, register
 pytestmark = pytest.mark.anyio
 
 
-async def setup_student(client, db, email, *, complete=True):
+async def setup_student(client, db, email, *, premium=True):
     student = await register(client, email)
-    if complete:
-        audit = await db.scalar(
-            select(Audit).where(Audit.user_id == student["user"]["id"])
-        )
-        audit.status = "completed"
-        audit.completed_at = datetime.now(UTC)
-        await db.commit()
+    user_id = student["user"]["id"]
+    audit = await db.scalar(select(Audit).where(Audit.user_id == user_id))
+    audit.status = "completed"
+    audit.completed_at = datetime.now(UTC)
+    await db.commit()
+    if premium:
+        await grant_premium(db, user_id)
     return student
 
 
@@ -204,21 +206,101 @@ async def test_completed_error_review_and_theory_affect_tomorrow_but_keep_snapsh
     assert tomorrow["steps"][0]["lesson"]["id"] == "grammar_20_28.present_perfect"
 
 
-async def test_incomplete_audit_and_unauthenticated_student_cannot_start(
-    client, db_session
+async def assert_daily_access_denied(client, db, user, plan_id, step_id, task):
+    auth = headers(user)
+    assert (await client.get("/daily-plan/today", headers=auth)).status_code == 403
+    assert (
+        await client.post("/daily-plan/start", headers=auth, json={})
+    ).status_code == 403
+    assert (await client.get(f"/daily-plan/{plan_id}", headers=auth)).status_code == 403
+    assert (
+        await client.post(
+            f"/daily-plan/{plan_id}/steps/{step_id}/complete", headers=auth
+        )
+    ).status_code == 403
+    assert (await send_answer(client, db, user, task)).status_code == 403
+    assert await db.scalar(select(func.count(TaskAttempt.id))) == 0
+
+
+async def test_unauthenticated_student_cannot_start(client):
+    assert (await client.get("/daily-plan/today")).status_code == 401
+    assert (await client.post("/daily-plan/start", json={})).status_code == 401
+
+
+@pytest.mark.parametrize("state", ["active_audit", "free", "no_audit"])
+async def test_without_premium_only_standalone_answers_are_saved(
+    client, db_session, monkeypatch, state
+):
+    if state == "no_audit":
+        monkeypatch.setattr(
+            "backend.app.service.auth.AuditService.create_audit",
+            AsyncMock(return_value=None),
+        )
+    else:
+        await seed_audit_sets(db_session)
+    email = "daily-without-premium@example.com"
+    if state == "free":
+        user = await setup_student(client, db_session, email, premium=False)
+    else:
+        user = await register(client, email)
+    task_id, ((exam, _),) = await add_group(db_session)
+    await db_session.commit()
+    task = {"task_id": task_id, "exam_task_id": exam.id}
+    await assert_daily_access_denied(
+        client, db_session, user, 1, 1, {**task, "daily_plan_task_id": 1}
+    )
+    assert await db_session.scalar(select(func.count(DailyPlan.id))) == 0
+    response = await send_answer(client, db_session, user, task)
+    assert response.status_code == 200, response.text
+    attempt = (await db_session.scalars(select(TaskAttempt))).one()
+    assert attempt.user_id == user["user"]["id"]
+    assert attempt.mode is AttemptMode.free_practice
+    assert attempt.daily_plan_task_id is None
+
+
+@pytest.mark.parametrize("state", ["expired", "revoked"])
+async def test_lost_premium_blocks_reading_and_changing_a_saved_plan(
+    client, db_session, tmp_path, monkeypatch, state
 ):
     await seed_audit_sets(db_session)
     user = await setup_student(
-        client, db_session, "daily-audit-active@example.com", complete=False
+        client, db_session, "daily-lost-premium@example.com", premium=False
     )
-    assert (
-        await client.get("/daily-plan/today", headers=headers(user))
-    ).status_code == 409
-    assert (
-        await client.post("/daily-plan/start", headers=headers(user), json={})
-    ).status_code == 409
-    assert (await client.get("/daily-plan/today")).status_code == 401
-    assert await db_session.scalar(select(func.count(DailyPlan.id))) == 0
+    period = await grant_premium(db_session, user["user"]["id"])
+    await add_group(db_session)
+    await db_session.commit()
+    catalog = publish_catalog(tmp_path, [lesson("grammar_20_28", "past_simple")])
+    monkeypatch.setattr(
+        daily_schedule,
+        "DailyPlanService",
+        lambda db: DailyPlanService(db, theory_catalog_path=catalog),
+    )
+    started = await client.post(
+        "/daily-plan/start", headers=headers(user), json={"minutes": 15}
+    )
+    assert started.status_code == 200, started.text
+    plan = started.json()
+    theory, practice = plan["steps"]
+    assert theory["kind"] == "theory"
+    task = practice["items"][0]
+    assert task["daily_plan_task_id"] is not None
+
+    now = datetime.now(UTC)
+    if state == "expired":
+        period.starts_at = now - timedelta(days=31)
+        period.ends_at = now - timedelta(seconds=1)
+    else:
+        period.revoked_at = now
+    await db_session.commit()
+
+    await assert_daily_access_denied(
+        client, db_session, user, plan["id"], theory["id"], task
+    )
+    assert await db_session.scalar(select(func.count(DailyPlan.id))) == 1
+    completed = await db_session.scalars(
+        select(DailyPlanStep.completed_at).where(DailyPlanStep.id == theory["id"])
+    )
+    assert completed.one() is None
 
 
 async def test_concurrent_starts_create_one_snapshot(client, db_session):

@@ -1,13 +1,23 @@
-from sqlalchemy.ext.asyncio import AsyncSession
-from backend.app.exceptions.exception_classes import InvalidTrainingError, TrainingNotFoundError, TrainingAlreadyCompletedError, TrainingNotCompletedError
+from datetime import UTC, datetime
+
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.exceptions.exception_classes import (
+    InvalidTrainingError,
+    TrainingAlreadyCompletedError,
+    TrainingNotCompletedError,
+    TrainingNotFoundError,
+)
 from backend.app.models.task import ExamTask, Task
-from backend.app.models.training import Training, TrainingSelectionMode, TrainingItem
-from backend.app.models.task_attempt import TaskAttempt, ExamTaskResult
-from datetime import datetime, UTC
+from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt
+from backend.app.models.training import Training, TrainingItem, TrainingSelectionMode
+from backend.app.service.access import AccessService
+from backend.app.service.tasks import bank_task_requires_ai
 from backend.app.service.training_ai import cancel_training_assessments
-from backend.app.utils.task_type import auto_check_task_types
 from backend.app.utils.max_score import get_max_score
+from backend.app.utils.task_type import auto_check_task_types
+
 
 class TrainingService:
     def __init__(self, db: AsyncSession):
@@ -21,15 +31,19 @@ class TrainingService:
         if len(exam_task_ids) != len(set(exam_task_ids)):
             raise InvalidTrainingError("Duplicate tasks are not allowed")
         
-        exam_tasks = ( await self.db.scalars(select(ExamTask).where(ExamTask.id.in_(exam_task_ids)))).all()
+        rows = (await self.db.execute(
+            select(ExamTask, bank_task_requires_ai())
+            .join(Task, Task.id == ExamTask.task_id)
+            .where(ExamTask.id.in_(exam_task_ids))
+        )).all()
 
-        if len(exam_tasks) != len(exam_task_ids):
+        if len(rows) != len(exam_task_ids):
             raise InvalidTrainingError("One or more tasks do not exist")
-        
-        exam_task_by_ids = {}
 
-        for exam_task in exam_tasks:
-            exam_task_by_ids[exam_task.id] = exam_task 
+        if any(requires_ai for _, requires_ai in rows):
+            await AccessService(self.db).require_ai_access(user_id)
+
+        exam_task_by_ids = {exam.id: exam for exam, _ in rows}
         
         try:
             training = Training(

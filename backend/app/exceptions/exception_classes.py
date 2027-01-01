@@ -64,7 +64,11 @@ class AuditConfigurationError(AppError):
     status_code = 503
 
 
-class AuditAiCheckLimitError(AppError):
+class AccessDeniedError(AppError):
+    status_code = 403
+
+
+class AiCheckLimitError(AppError):
     status_code = 409
 
 

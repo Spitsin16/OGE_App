@@ -1,13 +1,15 @@
-from asyncio import CancelledError
-from datetime import UTC, datetime
 import asyncio
 import re
+from asyncio import CancelledError
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.exceptions.exception_classes import (
+    AiCheckLimitError,
     AICheckUnavailableError,
     InvalidTaskAnswersError,
     TaskNotFoundError,
@@ -21,10 +23,13 @@ from backend.app.schemas.oral_assessment import (
     MonologueEvaluation,
     OralAssessmentResponse,
 )
-from backend.app.service.audit import AuditService
-from backend.app.service.audit_ai import (
-    release_audit_ai_check, reserve_audit_ai_check, settle_audit_ai_check, lock_audit_ai_reservation,
+from backend.app.service.access import AccessService
+from backend.app.service.ai_quota import (
+    lock_ai_reservation,
+    release_ai_check,
+    settle_ai_check,
 )
+from backend.app.service.audit import AuditService
 from backend.app.service.speech_reading import SpeechReadingService
 from backend.app.service.tasks import TaskService
 from backend.app.service.training_ai import (
@@ -42,6 +47,48 @@ from backend.app.utils.yandex_ai import ask_yandex
 class OralAssessmentService:
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    @asynccontextmanager
+    async def _claim(self, user_id: int, assessment_id: int, expected_status: str):
+        """One worker per oral job, with no row lock during provider calls."""
+        job = await self.db.scalar(
+            select(OralAssessment)
+            .where(
+                OralAssessment.id == assessment_id, OralAssessment.user_id == user_id
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if job is None:
+            raise TaskNotFoundError("Oral assessment not found")
+        now = datetime.now(UTC)
+        busy = (
+            job.processing_started_at
+            and job.processing_started_at > now - timedelta(minutes=10)
+        )
+        if job.status != expected_status or busy:
+            await self.db.commit()
+            yield job, None
+            return
+        job.processing_started_at = now
+        await self.db.commit()
+        try:
+            yield job, now
+        except (Exception, CancelledError):
+            await self.db.rollback()
+            raise
+        finally:
+            # An expired worker must never clear a newer worker's claim.
+            await self.db.execute(
+                update(OralAssessment)
+                .where(
+                    OralAssessment.id == assessment_id,
+                    OralAssessment.processing_started_at == now,
+                )
+                .values(processing_started_at=None)
+                .execution_options(synchronize_session=False)
+            )
+            await self.db.commit()
 
     @staticmethod
     def _response(job: OralAssessment) -> OralAssessmentResponse:
@@ -134,7 +181,9 @@ class OralAssessmentService:
                 {"text": question.text, "verified": question.verified}
                 for question in questions
             ]
-        reservation_id = await reserve_audit_ai_check(self.db, user_id, "oral", number)
+        reservation_id = await AccessService(self.db).reserve_ai_check(
+            user_id, "oral", number, training_item_id=training_item_id
+        )
         try:
             operation_ids = []
             for audio in answers:
@@ -142,12 +191,12 @@ class OralAssessmentService:
                     await speechkit.start_recognition(audio) if audio else None
                 )
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
-            await release_audit_ai_check(self.db, reservation_id)
+            await release_ai_check(self.db, reservation_id)
             raise AICheckUnavailableError(
                 "Speech recognition is temporarily unavailable"
             ) from error
         except (Exception, CancelledError):
-            await release_audit_ai_check(self.db, reservation_id)
+            await release_ai_check(self.db, reservation_id)
             raise
         try:
             if training_item_id is not None:
@@ -159,7 +208,7 @@ class OralAssessmentService:
                 task_id=task_id,
                 exam_task_id=exam_task_id,
                 training_item_id=training_item_id,
-                audit_ai_check_id=reservation_id,
+                ai_check_id=reservation_id,
                 exam_number=number,
                 task_text=task_text,
                 operation_ids=operation_ids,
@@ -167,28 +216,36 @@ class OralAssessmentService:
                 questions_snapshot=questions_snapshot,
                 status="pending",
             )
-            await lock_audit_ai_reservation(self.db, reservation_id)
+            await lock_ai_reservation(self.db, reservation_id)
             self.db.add(job)
             await self.db.flush()
             response = self._response(job)
             await self.db.commit()
             return response
         except (Exception, CancelledError):
-            await release_audit_ai_check(self.db, reservation_id)
+            await release_ai_check(self.db, reservation_id)
             raise
 
     async def get_result(
         self, user_id: int, assessment_id: int
     ) -> OralAssessmentResponse:
-        job = await self.db.scalar(
-            select(OralAssessment).where(
-                OralAssessment.id == assessment_id, OralAssessment.user_id == user_id
-            )
-        )
-        if job is None:
-            raise TaskNotFoundError("Oral assessment not found")
-        if job.status != "pending":
-            return self._response(job)
+        # A paid job can finish after the period expires. Keep the basic score.
+        async with self._claim(user_id, assessment_id, "pending") as (job, claimed_at):
+            if claimed_at is None:
+                response = self._response(job)
+            else:
+                response = await self._poll_result(job, claimed_at)
+        if (await AccessService(self.db).resolve(user_id)).features.ai_tasks:
+            return response
+        basic = None
+        if response.status == "completed" and response.result is not None:
+            basic = {key: response.result.get(key) for key in ("score", "max_score")}
+        return response.model_copy(update={"result": basic})
+
+    async def _poll_result(
+        self, job: OralAssessment, claimed_at: datetime
+    ) -> OralAssessmentResponse:
+        user_id, assessment_id = job.user_id, job.id
         ids, reference_id, number, task_text, questions_snapshot, previous = (
             job.operation_ids,
             job.reference_operation_id,
@@ -198,18 +255,12 @@ class OralAssessmentService:
             job.evaluation or {},
         )
         training_item_id = job.training_item_id
-        await self.db.rollback()
         try:
 
             async def recognize(operation_id):
                 if operation_id is None:
                     return "completed", ""
-                try:
-                    return await speechkit.get_recognition(operation_id)
-                except httpx.HTTPStatusError as error:
-                    if error.response.status_code == 429:
-                        return "pending", None
-                    raise
+                return await speechkit.poll_recognition(operation_id)
 
             cached = previous.get("recognized_answers", {})
 
@@ -243,10 +294,11 @@ class OralAssessmentService:
                         OralAssessment.user_id == user_id,
                     )
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
                 if job is None:
                     raise TaskNotFoundError("Oral assessment not found")
-                if job.status == "pending" and job.operation_ids == ids:
+                if job.status == "pending" and job.processing_started_at == claimed_at:
                     stored = dict((job.evaluation or {}).get("recognized_answers", {}))
                     for i, (state, transcript) in enumerate(results):
                         if (
@@ -256,9 +308,6 @@ class OralAssessmentService:
                         ):
                             stored[str(i)] = transcript
                     job.evaluation = {"recognized_answers": stored}
-                    response = self._response(job)
-                    await self.db.commit()
-                    return response
                 return self._response(job)
             failed_positions = [
                 i + 1
@@ -364,9 +413,13 @@ class OralAssessmentService:
         )
         if job is None:
             raise TaskNotFoundError("Oral assessment not found")
-        if job.status == "pending" and training is not None and training.completed_at is not None:
+        if (
+            job.status == "pending"
+            and training is not None
+            and training.completed_at is not None
+        ):
             await cancel_assessment(self.db, job)
-        if job.status == "pending" and job.operation_ids == ids:
+        if job.status == "pending" and job.processing_started_at == claimed_at:
             if status == "completed":
                 if job.training_item_id is not None:
                     if training is None:
@@ -396,17 +449,17 @@ class OralAssessmentService:
                 if evaluation["score"] is not None:
                     exam_task = await self.db.get(ExamTask, job.exam_task_id)
                     task = await self.db.get(Task, job.task_id)
-                    await AuditService(self.db).record_attempt(user_id, exam_task, task, attempt)
+                    await AuditService(self.db).record_attempt(
+                        user_id, exam_task, task, attempt
+                    )
             job.status = status
             job.evaluation = evaluation
             if status in ("completed", "failed"):
                 job.scoring_finished_at = datetime.now(UTC)
-                await settle_audit_ai_check(
-                    self.db, job.audit_ai_check_id, succeeded=status == "completed"
+                await settle_ai_check(
+                    self.db, job.ai_check_id, succeeded=status == "completed"
                 )
-        result = self._response(job)
-        await self.db.commit()
-        return result
+        return self._response(job)
 
     async def retry_interview(
         self, user_id: int, assessment_id: int, answers: list[bytes]
@@ -422,6 +475,7 @@ class OralAssessmentService:
             raise InvalidTaskAnswersError(
                 "This assessment does not need new recordings"
             )
+        await AccessService(self.db).require_ai_access(user_id)
         required = set(job.evaluation["retry_positions"])
         supplied = {i + 1 for i, audio in enumerate(answers) if audio}
         if required != supplied:
@@ -431,7 +485,20 @@ class OralAssessmentService:
         for audio in answers:
             if audio:
                 validate_reading_audio(audio)
-        await self.db.rollback()
+        async with self._claim(user_id, assessment_id, "needs_retry") as (
+            job,
+            claimed_at,
+        ):
+            if claimed_at is None or set(job.evaluation["retry_positions"]) != required:
+                raise AiCheckLimitError(
+                    "Interview retry already in progress or completed"
+                )
+            return await self._retry_recordings(job, claimed_at, answers)
+
+    async def _retry_recordings(
+        self, job: OralAssessment, claimed_at: datetime, answers: list[bytes]
+    ) -> OralAssessmentResponse:
+        user_id, assessment_id = job.user_id, job.id
         try:
             new_ids = {
                 i: await speechkit.start_recognition(audio)
@@ -448,19 +515,15 @@ class OralAssessmentService:
                 OralAssessment.id == assessment_id, OralAssessment.user_id == user_id
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if job is None:
             raise TaskNotFoundError("Oral assessment not found")
-        if (
-            job.status != "needs_retry"
-            or set(job.evaluation["retry_positions"]) != required
-        ):
+        if job.status != "needs_retry" or job.processing_started_at != claimed_at:
             raise InvalidTaskAnswersError("Assessment has already been updated")
         ids = list(job.operation_ids)
         for index, operation_id in new_ids.items():
             ids[index] = operation_id
         job.operation_ids = ids
         job.status = "pending"
-        response = self._response(job)
-        await self.db.commit()
-        return response
+        return self._response(job)

@@ -18,9 +18,13 @@ class SubmitLetterRequest(BaseModel):
     training_item_id: int | None = Field(default=None, gt=0)
 
 
-class LetterResponse(LetterCheckResult):
+class LetterSummary(BaseModel):
     attempt_id: int
     exam_task_result_id: int
     total_score: int
     max_score: int = 10
     word_count: int
+
+
+class LetterResponse(LetterCheckResult, LetterSummary):
+    pass

@@ -91,3 +91,14 @@ async def get_recognition(operation_id: str) -> tuple[str, str | None]:
                 raise ValueError("SpeechKit returned an invalid transcript")
             segments.append(value)
     return "completed", " ".join(segments)
+
+
+async def poll_recognition(operation_id: str) -> tuple[str, str | None]:
+    try:
+        return await get_recognition(operation_id)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code in (404, 410):
+            return "failed", None
+        if error.response.status_code == 429:
+            return "pending", None
+        raise

@@ -9,11 +9,9 @@ from backend.app.exceptions.exception_classes import (
     DailyPlanNotFoundError,
     InvalidDailyPlanError,
 )
-from backend.app.models.audit import Audit
 from backend.app.models.daily_plan import DailyPlan, DailyPlanStep, DailyPlanTask
 from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import ExamTaskResult, TaskAttempt, TaskItemAnswer
-from backend.app.models.user import User
 from backend.app.schemas.daily_plan import (
     DailyErrorResponse,
     DailyPlanResponse,
@@ -21,7 +19,7 @@ from backend.app.schemas.daily_plan import (
     DailyTaskResponse,
 )
 from backend.app.scoring.config import DEFAULT_CONFIG
-from backend.app.service.audit import AuditService
+from backend.app.service.access import AccessService
 from backend.app.service.daily_plan import DailyPlanPreview, DailyPlanService
 
 REVIEW_INTERVAL = timedelta(days=7)
@@ -41,22 +39,19 @@ class DailyScheduleService:
         self.db = db
 
     async def today(self, user_id: int, minutes: int) -> DailyPlanResponse:
+        await AccessService(self.db).require_daily_plan(user_id)
         now = utc_now()
         day = study_date(now)
         plan = await self._find_today(user_id, day)
         if plan is not None:
             return await self._snapshot(plan)
-        await self._require_completed_audit(user_id)
         proposal = await self._propose(user_id, minutes, now)
         return await self._preview_response(user_id, day, proposal)
 
     async def start(self, user_id: int, minutes: int) -> DailyPlanResponse:
-        await self._require_completed_audit(user_id)
+        # The account lock also serializes starts before the first plan exists.
+        await AccessService(self.db).require_daily_plan(user_id, lock=True)
         try:
-            # The user row serializes starts even before the first plan exists.
-            await self.db.scalar(
-                select(User.id).where(User.id == user_id).with_for_update()
-            )
             now = utc_now()
             day = study_date(now)
             plan = await self._find_today(user_id, day)
@@ -113,6 +108,7 @@ class DailyScheduleService:
             raise
 
     async def get(self, user_id: int, plan_id: int) -> DailyPlanResponse:
+        await AccessService(self.db).require_daily_plan(user_id)
         plan = await self.db.scalar(
             select(DailyPlan).where(
                 DailyPlan.id == plan_id, DailyPlan.user_id == user_id
@@ -125,6 +121,7 @@ class DailyScheduleService:
     async def complete_step(
         self, user_id: int, plan_id: int, step_id: int
     ) -> DailyPlanResponse:
+        await AccessService(self.db).require_daily_plan(user_id, lock=True)
         try:
             row = (
                 await self.db.execute(
@@ -154,17 +151,6 @@ class DailyScheduleService:
         except Exception:
             await self.db.rollback()
             raise
-
-    async def _require_completed_audit(self, user_id: int) -> None:
-        status = await self.db.scalar(
-            select(Audit.status).where(Audit.user_id == user_id)
-        )
-        if status is not None and status != "completed":
-            status = (await AuditService(self.db).get_current_audit(user_id))["status"]
-        if status != "completed":
-            raise DailyPlanConflictError(
-                "Complete the audit before getting a daily plan"
-            )
 
     async def _find_today(self, user_id: int, day: date) -> DailyPlan | None:
         return await self.db.scalar(

@@ -3,11 +3,15 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import func, select
 
-from backend.app.exceptions.exception_classes import AuditAiCheckLimitError
-from backend.app.models.audit import Audit, AuditAiCheck, AuditItem
+from backend.app.exceptions.exception_classes import (
+    AccessDeniedError,
+    AiCheckLimitError,
+)
+from backend.app.models.ai_check import AiCheckReservation
+from backend.app.models.audit import Audit, AuditItem
 from backend.app.models.task import ExamTask, Task, TaskItem
 from backend.app.models.task_attempt import AttemptMode, ExamTaskResult, TaskAttempt
-from backend.app.service.audit_ai import reserve_audit_ai_check
+from backend.app.service.access import AccessService
 from backend.app.service.audit_lifecycle import advance_audit
 from backend.tests.test_registration_audit import seed_audit_sets
 from backend.tests.test_training import headers, register
@@ -179,18 +183,18 @@ async def test_ai_quota_cannot_reset_on_trial_extension(client, db_session):
         client, db_session, age=timedelta(days=3, hours=1), completed=21
     )
     db_session.add(
-        AuditAiCheck(
+        AiCheckReservation(
             audit_id=audit.id, exam_part="written", exam_number=35, status="used"
         )
     )
     await db_session.commit()
     user_id = user["user"]["id"]
-    with pytest.raises(AuditAiCheckLimitError, match="already been used"):
-        await reserve_audit_ai_check(db_session, user_id, "written", 35)
+    with pytest.raises(AiCheckLimitError, match="already been used"):
+        await AccessService(db_session).reserve_ai_check(user_id, "written", 35)
     await db_session.refresh(audit)
     assert audit.ends_at == audit.started_at + timedelta(days=5)
-    assert await reserve_audit_ai_check(db_session, user_id, "oral", 1) is not None
-    assert await db_session.scalar(select(func.count(AuditAiCheck.id))) == 2
+    assert await AccessService(db_session).reserve_ai_check(user_id, "oral", 1) is not None
+    assert await db_session.scalar(select(func.count(AiCheckReservation.id))) == 2
 
 
 @pytest.mark.parametrize(("days", "completed"), [(3, 22), (5, 0)])
@@ -198,10 +202,8 @@ async def test_ai_route_observes_completed_trial(client, db_session, days, compl
     user, audit, _ = await prepare_audit(
         client, db_session, age=timedelta(days=days, hours=1), completed=completed
     )
-    assert (
-        await reserve_audit_ai_check(db_session, user["user"]["id"], "written", 35)
-        is None
-    )
+    with pytest.raises(AccessDeniedError):
+        await AccessService(db_session).reserve_ai_check(user["user"]["id"], "written", 35)
     await db_session.refresh(audit)
     assert audit.status == "completed"
-    assert await db_session.scalar(select(func.count(AuditAiCheck.id))) == 0
+    assert await db_session.scalar(select(func.count(AiCheckReservation.id))) == 0
