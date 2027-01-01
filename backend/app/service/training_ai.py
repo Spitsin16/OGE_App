@@ -15,6 +15,17 @@ CANCELLED_MESSAGE = (
 )
 PENDING_MESSAGE = "Wait for AI checks to finish before completing the training"
 ORAL_CLAIM_TIMEOUT = timedelta(minutes=10)
+TRAINING_CHECK_TIMEOUT = timedelta(hours=24)
+
+
+def training_check_expired(
+    job: OralAssessment | SpeechRecognitionJob, now: datetime
+) -> bool:
+    """Only apply to an unsuccessful poll. A late successful grade is valid."""
+    if job.training_item_id is None:
+        return False
+    retry = job.last_retry_at if isinstance(job, OralAssessment) else None
+    return now - (retry or job.created_at) >= TRAINING_CHECK_TIMEOUT
 
 
 async def lock_training_for_item(

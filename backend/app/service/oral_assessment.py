@@ -37,6 +37,7 @@ from backend.app.service.training_ai import (
     ORAL_CLAIM_TIMEOUT,
     cancel_assessment,
     lock_training_for_item,
+    training_check_expired,
 )
 from backend.app.utils import speechkit
 from backend.app.utils.oral_prompt import build_oral_prompt
@@ -256,6 +257,7 @@ class OralAssessmentService:
             job.evaluation or {},
         )
         training_item_id = job.training_item_id
+        expired = training_check_expired(job, claimed_at)
         try:
 
             async def recognize(operation_id):
@@ -288,6 +290,8 @@ class OralAssessmentService:
                 reference = ("completed", "")
             statuses = [status for status, _ in results] + [reference[0]]
             if "pending" in statuses:
+                if expired:
+                    raise TimeoutError("Training recording is still pending")
                 job = await self.db.scalar(
                     select(OralAssessment)
                     .where(
@@ -397,10 +401,19 @@ class OralAssessmentService:
                 else:
                     evaluation = score_monologue(checked, transcripts[0])
                 status = "completed"
-        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
-            raise AICheckUnavailableError(
-                "Oral assessment is temporarily unavailable"
-            ) from error
+        except (
+            httpx.HTTPError,
+            ValueError,
+            KeyError,
+            IndexError,
+            TypeError,
+            TimeoutError,
+        ) as error:
+            if not expired:
+                raise AICheckUnavailableError(
+                    "Oral assessment is temporarily unavailable"
+                ) from error
+            status, evaluation = "failed", None
         training = None
         if training_item_id is not None:
             training = await lock_training_for_item(self.db, user_id, training_item_id)
@@ -526,5 +539,6 @@ class OralAssessmentService:
         for index, operation_id in new_ids.items():
             ids[index] = operation_id
         job.operation_ids = ids
+        job.last_retry_at = datetime.now(UTC)
         job.status = "pending"
         return self._response(job)

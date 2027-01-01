@@ -231,3 +231,80 @@ async def test_finish_only_discards_abandoned_reservations_in_its_training(
         await access.reserve_ai_check(
             uid, "written", 35, training_item_id=training["items"][0]["id"]
         )
+
+
+@pytest.mark.parametrize("number", [1, 2, 3])
+@pytest.mark.parametrize("error", [False, True])
+async def test_stalled_training_check_releases_quota_on_unsuccessful_poll(
+    client, db_session, monkeypatch, number, error
+):
+    user, training, path = await start_oral_check(
+        client, db_session, monkeypatch, number
+    )
+    auth = headers(user)
+    model = SpeechRecognitionJob if number == 1 else OralAssessment
+    job = await db_session.scalar(select(model))
+    job.created_at = datetime.now(UTC) - timedelta(hours=25)
+    await db_session.commit()
+
+    async def stalled(_operation):
+        if error:
+            raise ValueError("Malformed recognition result")
+        return "pending", None
+
+    monkeypatch.setattr("backend.app.utils.speechkit.get_recognition", stalled)
+    response = await client.get(path, headers=auth)
+    assert response.status_code == 200 and response.json()["status"] == "failed"
+    assert await db_session.scalar(select(AiCheckReservation.id)) is None
+    assert await db_session.scalar(select(TaskAttempt.id)) is None
+    finish = await client.post(
+        f"/training/finish_training/{training['id']}", headers=auth
+    )
+    assert finish.status_code == 200, finish.text
+
+
+async def test_late_completed_reading_is_preserved(client, db_session, monkeypatch):
+    user, _, path = await start_oral_check(client, db_session, monkeypatch, 1)
+    job = await db_session.scalar(select(SpeechRecognitionJob))
+    job.created_at = datetime.now(UTC) - timedelta(days=2)
+    await db_session.commit()
+
+    async def done(_operation):
+        return "completed", "I like blue skies."
+
+    monkeypatch.setattr("backend.app.utils.speechkit.get_recognition", done)
+    result = await client.get(path, headers=headers(user))
+    assert result.json()["status"] == "completed" and result.json()["score"] == 2
+    assert await db_session.scalar(select(AiCheckReservation.status)) == "used"
+
+
+async def test_retry_gets_a_fresh_waiting_period(client, db_session, monkeypatch):
+    user, training, path = await start_oral_check(client, db_session, monkeypatch, 2)
+    auth = headers(user)
+    job = await db_session.scalar(select(OralAssessment))
+    job.created_at = datetime.now(UTC) - timedelta(days=2)
+    await db_session.commit()
+
+    async def poll(operation):
+        if operation == "second":
+            return "pending", None
+        return "failed", None
+
+    async def resend(_audio):
+        return "second"
+
+    monkeypatch.setattr("backend.app.utils.speechkit.get_recognition", poll)
+    monkeypatch.setattr("backend.app.utils.speechkit.start_recognition", resend)
+    result = await client.get(path, headers=auth)
+    assert result.json()["status"] == "needs_retry"
+    resent = await client.post(
+        f"{path}/retry",
+        headers=auth,
+        files={"answer_1": ("retry.wav", wav_bytes(), "audio/wav")},
+    )
+    assert resent.status_code == 202
+    assert (await client.get(path, headers=auth)).json()["status"] == "pending"
+    finish = await client.post(
+        f"/training/finish_training/{training['id']}", headers=auth
+    )
+    assert finish.status_code == 409

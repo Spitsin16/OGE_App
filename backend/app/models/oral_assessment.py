@@ -32,6 +32,7 @@ class OralAssessment(Base):
         BigInteger, ForeignKey("exam_task_results.id"), unique=True
     )
     processing_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     scoring_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ai_check_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("ai_check_reservations.id", ondelete="SET NULL")
